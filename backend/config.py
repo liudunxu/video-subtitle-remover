@@ -85,7 +85,6 @@ class Config:
         self.subtitleAreaDeviationPixel = ConfigItem("Main", "SubtitleAreaDeviationPixel", 10)
         # X / Y 方向独立的 mask 外扩像素。
         # X 保持 10 与旧 subtitleAreaDeviationPixel 一致；Y 提升至 22 以覆盖 3-8px 残 + 抗锯齿 + 安全余量。
-        # 详见 docs/superpowers/specs/2026-06-10-subtitle-edge-residual-design.md
         self.subtitleAreaDeviationPixelX = ConfigItem("Main", "SubtitleAreaDeviationPixelX", 10)
         self.subtitleAreaDeviationPixelY = ConfigItem("Main", "SubtitleAreaDeviationPixelY", 22)
         # 同于判断两个文本框是否为同一行字幕，高度差距指定像素点以内认为是同一行
