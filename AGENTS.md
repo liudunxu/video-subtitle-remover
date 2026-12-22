@@ -5,6 +5,7 @@
 用户文档分工：
 
 - `README.md` / `README_en.md`：安装和快速上手。
+- `docs/architecture.md`：系统架构、处理分支和源码索引。
 - `docs/api.md`：当前 HTTP API 契约。
 - `docs/glyph_pipeline.md`：当前 Glyph 算法顺序、限制和审计。
 - `docs/vast_ai_gpu_service_runbook_zh.md`：本项目 Vast.ai 操作手册。
@@ -35,7 +36,7 @@ python backend/main.py --help
 python scripts/vast_ai_manager.py status
 python scripts/vast_ai_manager.py start
 python scripts/vast_ai_manager.py stop
-python scripts/vast_ai_manager.py logs <instance_id>
+python scripts/vast_ai_manager.py logs "${INSTANCE_ID:?请先设置实例 ID}"
 ```
 
 测试应放在 `tests/test_*.py` 并由 Git 跟踪。不要为忽略规则维护逐文件白名单；不要删除仍覆盖有效行为的测试来“清理”失败。

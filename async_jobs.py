@@ -24,12 +24,15 @@ JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 STORE_ID = re.compile(r"[a-f0-9]{32}")
 
 
-def _log_exception(job_id, exc):
-    """Record debugging frames without printing user input, URLs or credentials."""
+def exception_frames(exc):
+    """Keep debugging locations without printing user input, URLs or credentials."""
     import traceback
     frames = traceback.extract_tb(exc.__traceback__)
-    locations = [f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}" for frame in frames]
-    print(f"ERROR async_job={job_id} error_type={type(exc).__name__} frames={locations}", flush=True)
+    return [f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}" for frame in frames]
+
+
+def _log_exception(job_id, exc):
+    print(f"ERROR async_job={job_id} error_type={type(exc).__name__} frames={exception_frames(exc)}", flush=True)
 
 
 class JobConflict(Exception):

@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="610" viewBox="0 0 960 610" role="img" aria-labelledby="title desc">
+  <title id="title">视频字幕擦除架构</title>
+  <desc id="desc">CLI 从本地直接调用传统修复。同步和异步 HTTP 擦除共用处理锁，异步任务先持久化并由单个工作线程调度。服务按配置选择传统修复、区域处理或 Glyph，实际修复的结果由 FFmpeg 封装。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 10 5 0 10Z" fill="#46647d"/>
+    </marker>
+    <style>
+      text {font: 18px -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #314e69; text-anchor: middle}
+      .title {font-weight: 650; font-size: 22px; fill: #102d48}
+      .light {fill: #fff}
+      .code {font: 17px ui-monospace, Menlo, Consolas, monospace}
+      .flow {stroke: #46647d; stroke-width: 2.5; fill: none; stroke-linejoin: round; marker-end: url(#arrow)}
+      .process {fill: #fff; stroke: #b9ccda; stroke-width: 1.5}
+    </style>
+  </defs>
+  <rect width="960" height="610" fill="#f2f7fb" rx="12"/>
+  <!-- Entry points -->
+  <rect x="24" y="23" width="260" height="86" rx="9" fill="#203e58"/>
+  <rect x="308" y="23" width="300" height="86" rx="9" fill="#165785"/>
+  <rect x="632" y="23" width="304" height="86" rx="9" fill="#165785"/>
+  <g>
+    <text class="title light" x="154" y="59">本地 CLI</text>
+    <text class="code light" x="154" y="88">vsr-cli</text>
+    <text class="title light" x="458" y="59">HTTP 同步擦除</text>
+    <text class="light" x="458" y="88">等待处理结果</text>
+    <text class="title light" x="784" y="59">HTTP 异步擦除</text>
+    <text class="light" x="784" y="88">提交后按任务 ID 查询</text>
+  </g>
+  <!-- Scheduling -->
+  <path class="flow" d="M108 109V365"/>
+  <text x="186" y="215">独立进程</text>
+  <text x="186" y="243">直接调用</text>
+  <path class="flow" d="M458 109V246"/>
+  <path class="flow" d="M784 109V139"/>
+  <rect x="632" y="141" width="304" height="74" rx="8" class="process"/>
+  <text class="title" x="784" y="171">AsyncJobs</text>
+  <text x="784" y="197">磁盘持久化 · 单工作线程</text>
+  <path class="flow" d="M784 215V246"/>
+  <rect x="308" y="248" width="628" height="72" rx="8" fill="#dceefa" stroke="#8db7d3"/>
+  <text class="title" x="622" y="277">HTTP 共享处理入口</text>
+  <text class="code" x="622" y="304">_process_removal  ·  PROCESS_LOCK</text>
+  <!-- Processing routes -->
+  <path class="flow" d="M388 320V343H226V365"/>
+  <path class="flow" d="M480 320V365"/>
+  <path class="flow" d="M790 320V365"/>
+  <rect class="process" x="24" y="367" width="292" height="116" rx="8"/>
+  <rect class="process" x="334" y="367" width="292" height="116" rx="8"/>
+  <rect x="644" y="367" width="292" height="116" rx="8" fill="#def4ef" stroke="#79bbb0" stroke-width="1.5"/>
+  <text class="title" x="170" y="402">传统修复</text>
+  <text x="170" y="434">STTN · LaMa · ProPainter</text>
+  <text x="170" y="460">CLI 另支持 OpenCV</text>
+  <text class="title" x="480" y="402">区域修复与模糊</text>
+  <text class="code" x="480" y="434">lama_area</text>
+  <text class="code" x="480" y="460">blur_cover</text>
+  <text class="title" x="790" y="402">Glyph 字形修复</text>
+  <text x="790" y="434">STTN · ProPainter</text>
+  <text x="790" y="460">逐帧掩膜 · 分镜头推理</text>
+  <path class="flow" d="M170 483V521"/>
+  <path class="flow" d="M480 483V521"/>
+  <path class="flow" d="M790 483V521"/>
+  <rect x="24" y="523" width="912" height="64" rx="9" fill="#0b655f"/>
+  <text class="title light" x="480" y="563">FFmpeg 编码与音频封装　→　本地文件或 HTTP 下载</text>
+</svg>

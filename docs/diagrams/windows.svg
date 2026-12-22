@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="232" viewBox="0 0 960 232" role="img" aria-labelledby="title desc">
+  <title id="title">Glyph 推理窗口与重叠帧</title>
+  <desc id="desc">同一镜头的两个 80 帧窗口从第 0 和 60 帧开始，帧 60 到 79 同时参与两个窗口。第 140 帧切镜后重新计算窗口。</desc>
+  <rect width="960" height="232" rx="12" fill="#f2f7fb"/>
+  <g text-anchor="middle" font-family="-apple-system, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" fill="#203e58">
+    <!-- The x axis uses five units per frame. Intervals are half-open. -->
+    <path d="M114 54H914" stroke="#93adbe" stroke-width="2"/>
+    <path d="M114 48v12M414 48v12M514 48v12M814 48v12" stroke="#657e94" stroke-width="2"/>
+    <text x="57" y="41">帧号</text>
+    <text x="114" y="36">0</text><text x="414" y="36">60</text><text x="514" y="36">80</text>
+    <text x="814" y="36">140</text>
+    <text x="57" y="98">窗口 A</text><text x="57" y="158">窗口 B</text>
+    <rect x="114" y="70" width="400" height="42" rx="6" fill="#165785"/>
+    <rect x="414" y="130" width="400" height="42" rx="6" fill="#0b655f"/>
+    <path d="M414 70h94q6 0 6 6v30q0 6-6 6h-94ZM420 130h94v42h-94q-6 0-6-6v-30q0-6 6-6" fill="#fad293"/>
+    <text x="264" y="98" fill="white">0–79</text><text x="664" y="158" fill="white">60–139</text>
+    <path d="M414 57V181H514V57" fill="none" stroke="#a46517" stroke-width="1.7" stroke-dasharray="4 4"/>
+    <text x="464" y="212" fill="#85460c">60–79 帧重叠，共 20 帧</text>
+    <path d="M814 57V187" stroke="#314e69" stroke-width="2" stroke-dasharray="5 4"/>
+    <text x="874" y="111">切镜后</text><text x="874" y="139">重新分窗</text>
+  </g>
+</svg>

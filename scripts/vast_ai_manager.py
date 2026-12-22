@@ -7,6 +7,7 @@ Reads the API key from the VAST_API_KEY environment variable.
 import argparse
 import datetime
 import json
+import math
 import os
 import re
 import sys
@@ -106,17 +107,10 @@ def latest_digest() -> str:
     resp.raise_for_status()
     data = resp.json()
 
-    digest = data.get("digest")
-    if not digest and "images" in data:
-        for img in data["images"]:
-            if img.get("architecture") == "amd64":
-                digest = img.get("digest")
-                break
-        if not digest:
-            digest = data["images"][0].get("digest")
-    if not digest:
-        _die("Could not resolve Docker image digest from Docker Hub.")
-    return digest
+    for img in data.get("images") or []:
+        if img.get("os") == "linux" and img.get("architecture") == "amd64" and img.get("digest"):
+            return img["digest"]
+    _die("Could not resolve linux/amd64 image digest from Docker Hub.")
 
 
 def list_instances(key: str, cols: Optional[List[str]] = None) -> List[Dict[str, Any]]:
@@ -190,6 +184,7 @@ def search_offers(
     min_vram_mb: int = DEFAULT_MIN_VRAM_MB,
     max_price: float = DEFAULT_MAX_PRICE,
     limit: int = 200,
+    disk: int = DEFAULT_DISK,
 ) -> List[Dict[str, Any]]:
     payload: Dict[str, Any] = {
         "gpu_name": {"in": [gpu_name]},
@@ -197,6 +192,9 @@ def search_offers(
         # （此前是 {"gte": 1}，曾因此选中一台 4x3090）。
         "num_gpus": {"eq": 1},
         "gpu_ram": {"gte": min_vram_mb},
+        "disk_space": {"gte": disk},
+        "allocated_storage": disk,
+        "direct_port_count": {"gte": 1},
         "verified": {"eq": True},
         "rentable": {"eq": True},
         "rented": {"eq": False},
@@ -205,7 +203,7 @@ def search_offers(
     }
     # 单价上限在服务端过滤：vast 返回的 offer 不按价格排序，limit 截断可能把
     # 便宜机器挡在外面，所以先让服务端按价格筛，再在结果里排序。
-    if max_price and max_price > 0:
+    if max_price > 0:
         payload["dph_total"] = {"lte": max_price}
     resp = requests.post(
         f"{BASE_URL}/bundles/", headers=_headers(key), json=payload, timeout=60
@@ -213,11 +211,25 @@ def search_offers(
     resp.raise_for_status()
     data = resp.json()
     offers = data.get("offers", []) or []
-    # 黑名单国家的 offer 直接排除，不参与排序与创建
-    return [
-        o for o in offers
-        if _offer_country(o) not in _OFFER_COUNTRY_BLACKLIST
-    ]
+    # Check the actual quote before choosing a GPU tier or spending money.
+    eligible = []
+    for offer in offers:
+        price = offer.get("dph_total")
+        if (
+            offer.get("gpu_name") == gpu_name
+            and offer.get("num_gpus") == 1
+            and (offer.get("gpu_ram") or 0) >= min_vram_mb
+            and (offer.get("direct_port_count") or 0) >= 1
+            and (offer.get("disk_space") or 0) >= disk
+            and offer.get("verified", offer.get("verification") == "verified") is True
+            and offer.get("rentable", True) is True
+            and not offer.get("rented")
+            and _offer_country(offer) not in _OFFER_COUNTRY_BLACKLIST
+            and isinstance(price, (int, float)) and math.isfinite(price) and price >= 0
+            and (max_price == 0 or price <= max_price)
+        ):
+            eligible.append(offer)
+    return eligible
 
 
 def create_instance(
@@ -280,19 +292,17 @@ def instance_logs(key: str, instance_id: int, tail: str = "800") -> str:
     data = resp.json()
     result_url = data.get("result_url")
     if not result_url:
-        raise RuntimeError(f"No result_url in log response: {data}")
+        raise RuntimeError("No log URL in Vast response.")
 
-    deadline = time.time() + 30
-    last_error: Optional[Exception] = None
-    while time.time() < deadline:
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
         try:
             log_resp = requests.get(result_url, timeout=30)
             log_resp.raise_for_status()
             return log_resp.text
-        except requests.RequestException as e:
-            last_error = e
+        except requests.RequestException:
             time.sleep(2)
-    raise RuntimeError(f"Could not fetch logs from {result_url}: {last_error}")
+    raise RuntimeError("Could not retrieve instance logs.")
 
 
 def _public_url(instance: Dict[str, Any]) -> Optional[str]:
@@ -342,7 +352,7 @@ def _build_known_good_entry(instance_id: int, offer: Dict[str, Any], image: str)
         "machine_id": offer.get("machine_id"),
         "gpu_name": offer.get("gpu_name"),
         "cpu_name": offer.get("cpu_name"),
-        "country_code": offer.get("country_code"),
+        "country_code": _offer_country(offer),
         "region": _offer_region(offer),
         "image": image,
         "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -351,7 +361,7 @@ def _build_known_good_entry(instance_id: int, offer: Dict[str, Any], image: str)
 
 
 def _offer_country(offer: Dict[str, Any]) -> str:
-    country = (offer.get("country_code") or "").upper()
+    country = (offer.get("country_code") or "").strip().upper()
     if not country:
         # vast 的 geolocation 形如 "City, CC"，取逗号后的国家码精确匹配，
         # 避免子串误伤（如 "in" 命中 "Singapore"）。
@@ -472,11 +482,75 @@ def cmd_stop(key: str, args: argparse.Namespace) -> int:
     return 0
 
 
+def _health_ok(url: str) -> bool:
+    try:
+        resp = requests.get(f"{url}/health", timeout=10, allow_redirects=False)
+        print(f"  /health status={resp.status_code}")
+        if resp.status_code != 200:
+            return False
+        body = resp.json()
+        return isinstance(body, dict) and body.get("ok") is True
+    except (requests.RequestException, ValueError):
+        return False
+
+
+def _verify_instance(key: str, instance_id: int, args: argparse.Namespace) -> None:
+    def fail(reason):
+        _die(f"Instance {instance_id}: {reason}. It may still incur charges. Check status before retrying.")
+
+    deadline = time.monotonic() + args.timeout
+    while time.monotonic() < deadline:
+        try:
+            instance = get_instance(key, instance_id)
+        except (requests.RequestException, ValueError, RuntimeError):
+            fail("could not verify instance status")
+        if instance:
+            if str(instance.get("id")) != str(instance_id) or not is_project_label(instance.get("label")):
+                fail("instance ID or project label changed")
+            url = _public_url(instance)
+            if instance.get("actual_status") == "running" and url:
+                break
+        time.sleep(args.interval)
+    else:
+        fail("timed out waiting for running and port mapping")
+
+    deadline = time.monotonic() + args.health_timeout
+    while time.monotonic() < deadline:
+        if _health_ok(url):
+            break
+        time.sleep(args.interval)
+    else:
+        fail("health check timed out")
+
+    try:
+        logs = instance_logs(key, instance_id)
+    except (requests.RequestException, ValueError, RuntimeError):
+        fail("could not verify GPU logs")
+    if args.show_logs:
+        print(logs[-4000:])
+    if logs.rfind("GPU runtime check passed") <= logs.rfind("GPU runtime check failed"):
+        fail("no successful GPU runtime check in recent logs")
+    print(f"Instance ready: {instance_id} (GPU runtime check passed)")
+    print(f"Public URL: {url}")
+
+
 def cmd_start(key: str, args: argparse.Namespace) -> int:
     try:
         require_project_label(args.label)
     except ValueError as e:
         _die(f"Error: {e}")
+    if not math.isfinite(args.max_price) or args.max_price < 0:
+        _die("--max-price must be finite and non-negative.")
+    if args.disk <= 0 or args.min_vram_mb < DEFAULT_MIN_VRAM_MB:
+        _die(f"Require positive disk and at least {DEFAULT_MIN_VRAM_MB} MB VRAM.")
+    if min(args.timeout, args.health_timeout, args.interval) <= 0:
+        _die("Timeouts and polling interval must be positive.")
+
+    for instance in matching_instances(list_instances(key)):
+        if instance.get("actual_status") == "running":
+            print(f"Verifying existing instance {instance['id']} for reuse.")
+            _verify_instance(key, instance["id"], args)
+            return 0
 
     image = args.image
     if not image:
@@ -484,34 +558,6 @@ def cmd_start(key: str, args: argparse.Namespace) -> int:
         image = f"{DOCKER_REPO}@{digest}"
         print(f"Resolved latest image: {image}")
 
-    # 1. Check existing
-    instances = list_instances(key)
-    matches = matching_instances(instances)
-    running = []
-    for instance in matches:
-        if instance.get("actual_status") != "running":
-            continue
-        current = get_instance(key, instance["id"])
-        if (
-            current
-            and is_project_label(current.get("label"))
-            and current.get("actual_status") == "running"
-        ):
-            running.append(current)
-    if running:
-        print("Found existing running instance(s); reusing the first one.")
-        for i in running:
-            url = _public_url(i)
-            print(f"  {i['id']} {i.get('label')} -> {url or 'no public URL yet'}")
-        return 0
-
-    if matches:
-        print(
-            f"WARNING: Found {len(matches)} matching instance(s), but none remain running. "
-            "Continuing to create a new one."
-        )
-
-    # 2. Load known-good history and search offers
     known_good = load_known_good(args.known_good_file)
     known_good_machine_ids = {i.get("machine_id") for i in known_good if i.get("machine_id")}
     if known_good_machine_ids:
@@ -534,6 +580,7 @@ def cmd_start(key: str, args: argparse.Namespace) -> int:
             gpu_name=gpu_name,
             min_vram_mb=args.min_vram_mb,
             max_price=args.max_price,
+            disk=args.disk,
         )
         if offers:
             break
@@ -544,22 +591,10 @@ def cmd_start(key: str, args: argparse.Namespace) -> int:
             "--max-price 0 to disable the cap."
         )
 
-    # Filter for direct port capability (direct_port_count >= 1)
-    direct_offers = [
-        o
-        for o in offers
-        if o.get("direct_port_count", 0) >= 1 or o.get("direct_port_count") is None
-    ]
-    if not direct_offers:
-        _die("No offers with direct ports found.")
+    offers.sort(key=lambda o: _score_offer(o, known_good_machine_ids))
 
-    direct_offers.sort(key=lambda o: _score_offer(o, known_good_machine_ids))
-    print(f"Found {len(direct_offers)} offer(s) with direct ports.")
-
-    # 3. Try creating from best offers
-    created_id: Optional[int] = None
-    chosen_offer: Optional[Dict[str, Any]] = None
-    for offer in direct_offers[:5]:
+    # Only a definite rejection is safe to retry with another offer.
+    for offer in offers[:5]:
         offer_id = offer.get("id")
         region = _offer_region(offer)
         cpu = offer.get("cpu_name", "unknown")
@@ -577,109 +612,39 @@ def cmd_start(key: str, args: argparse.Namespace) -> int:
                 disk=args.disk,
                 env=REQUIRED_ENV,
             )
-            created_id = result.get("new_contract")
-            if created_id:
-                chosen_offer = offer
-                print(f"Created instance {created_id} from offer {offer_id}.")
-                break
-        except requests.HTTPError as e:
-            print(f"  Offer {offer_id} failed: {e}", file=sys.stderr)
-            continue
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status in (400, 404, 409, 410, 422):
+                print(f"  Offer {offer_id} rejected (HTTP {status}).", file=sys.stderr)
+                continue
+            _die(f"Creation uncertain for offer {offer_id}. Check status before retrying.")
+        except (requests.RequestException, ValueError):
+            _die(f"Creation uncertain for offer {offer_id}. Check status before retrying.")
+        created_id = result.get("new_contract") if isinstance(result, dict) else None
+        if not created_id:
+            _die(f"Creation uncertain for offer {offer_id}. Check status before retrying.")
 
-    if not created_id:
-        _die("Could not create instance from any suitable offer.")
-
-    # 4. Poll until running and port assigned
-    print("Polling instance status...")
-    deadline = time.time() + args.timeout
-    public_url: Optional[str] = None
-    while time.time() < deadline:
-        instance = get_instance(key, created_id)
-        if not instance:
-            time.sleep(args.interval)
-            continue
-
-        status = instance.get("actual_status", "?")
-        public_url = _public_url(instance)
-        print(f"  status={status}, url={public_url or 'pending'}")
-
-        if status == "running" and public_url:
-            break
-        time.sleep(args.interval)
-    else:
-        _die(f"Timed out waiting for instance {created_id} to become reachable.")
-
-    print(f"Instance {created_id} is running at {public_url}")
-
-    # 5. Health check
-    print("Waiting for /health ...")
-    health_ok = False
-    deadline = time.time() + args.health_timeout
-    while time.time() < deadline:
-        try:
-            resp = requests.get(f"{public_url}/health", timeout=10)
-            print(f"  /health status={resp.status_code} body={resp.text[:200]}")
-            if resp.status_code == 200:
-                health_ok = True
-                break
-        except Exception as e:
-            print(f"  /health error: {e}")
-        time.sleep(args.interval)
-
-    # 6. Logs
-    print("Fetching recent logs for GPU runtime check ...")
-    gpu_runtime_ok = False
-    try:
-        logs = instance_logs(key, created_id)
-        if "GPU runtime check passed" in logs:
-            gpu_runtime_ok = True
-            print("  Confirmed: GPU runtime check passed.")
-        else:
-            print("  GPU runtime check message not found in recent logs.")
-        if args.show_logs:
-            print("--- logs ---")
-            print(logs[-4000:])
-    except requests.HTTPError as e:
-        print(f"  Could not fetch logs: {e}", file=sys.stderr)
-
-    if not health_ok:
-        _die("Health check did not succeed within timeout.")
-
-    # Persist known-good entry
-    if gpu_runtime_ok and not args.no_save_known_good and chosen_offer is not None:
-        entry = _build_known_good_entry(created_id, chosen_offer, image)
-        known_good.append(entry)
-        save_known_good(known_good, args.known_good_file)
-
-    print(f"\nInstance ready: {created_id}")
-    print(f"Public URL: {public_url}")
-    return 0
+        print(f"Created instance {created_id} from offer {offer_id}.")
+        _verify_instance(key, created_id, args)
+        if not args.no_save_known_good:
+            known_good.append(_build_known_good_entry(created_id, offer, image))
+            save_known_good(known_good, args.known_good_file)
+        return 0
+    _die("Could not create instance from any suitable offer.")
 
 
 def cmd_logs(key: str, args: argparse.Namespace) -> int:
     try:
         logs = instance_logs(key, int(args.instance_id))
         print(logs)
-    except requests.HTTPError as e:
-        _die(f"Failed to fetch logs: {e}")
+    except (requests.RequestException, ValueError, RuntimeError):
+        _die("Failed to fetch instance logs.")
     return 0
 
 
 def cmd_health(key: str, args: argparse.Namespace) -> int:
-    """OmniVoice 风格健康探测：GET <url>/health，要求 200 且 {"ok": true}。"""
-    url = args.url.rstrip("/")
-    try:
-        resp = requests.get(f"{url}/health", timeout=10)
-    except Exception as e:
-        _die(f"health check error: {e}")
-    print(f"/health status={resp.status_code} body={resp.text[:300]}")
-    ok = False
-    try:
-        ok = resp.status_code == 200 and bool(resp.json().get("ok"))
-    except Exception:
-        ok = False
-    if not ok:
-        _die("health check failed (expect HTTP 200 with {\"ok\": true})")
+    if not _health_ok(args.url.rstrip("/")):
+        _die('health check failed (expect HTTP 200 with {"ok": true})')
     return 0
 
 
@@ -697,13 +662,13 @@ def main(argv: List[str] = None) -> int:
     sub.add_parser("status", help="List matching instances")
     sub.add_parser("list", help="Alias of status (OmniVoice-style verb)")
 
-    p_stop = sub.add_parser("stop", help="Delete all matching instances")
+    sub.add_parser("stop", help="Delete all matching instances")
     sub.add_parser("destroy-all", help="Alias of stop (OmniVoice-style verb)")
 
     p_health = sub.add_parser("health", help="Check <url>/health (no API key needed)")
     p_health.add_argument("url", help="Public base URL of the instance")
 
-    p_start = sub.add_parser("start", help="Start a new instance")
+    p_start = sub.add_parser("start", help="Verify and reuse a running instance or create one")
     p_start.add_argument("--image", default="", help="Docker image (defaults to latest digest)")
     p_start.add_argument("--label", default=DEFAULT_LABEL, help="Instance label")
     p_start.add_argument("--disk", type=int, default=DEFAULT_DISK, help="Disk size in GB")

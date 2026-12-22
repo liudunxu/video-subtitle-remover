@@ -1,198 +1,191 @@
 # VSR Vast.ai GPU 服务运维手册
 
-本文只描述当前 Video Subtitle Remover API。实例选择和删除的强制边界见 [AGENTS.md](../AGENTS.md)，日常操作统一使用 `scripts/vast_ai_manager.py`。
+[快速上手](../README.md) · [系统架构](architecture.md) · [HTTP API](api.md) · [Glyph 算法](glyph_pipeline.md) · **GPU 部署**
+
+[查看与启动](#2-日常操作) · [核对版本](#3-健康检查与版本核对) · [试跑视频](#4-最小端到端验证) · [更新服务](#5-代码与镜像更新) · [销毁实例](#6-停止与止损) · [排障](#7-常见问题)
+
+> [!WARNING]
+> `start` 在没有运行实例时可能产生费用。`stop` 会销毁标签前缀匹配的**所有实例**及其本地数据。操作前先查 `status`，需要保留的文件先下载。
 
 ## 1. 服务组成
 
-```text
-GitHub 源码
-  ├─ 代码更新：容器启动时浅同步 APP_GIT_REF
-  └─ 环境更新：GitHub Actions 构建 linux/amd64 Docker 镜像
-                         ↓
-                    Docker Hub
-                         ↓
-              Vast.ai 单 GPU 实例 :6006
-                         ↓
-        /health + GPU 日志 + 最小擦除 smoke test
+[GitHub Actions](../.github/workflows/vast-gpu-dockerhub.yml) 手动构建 linux/amd64 镜像。[容器入口](../docker/entrypoint-api-gpu.sh) 每次启动先检查 GPU，再[同步应用代码](../docker/runtime_code.sh)。两条路径可以使用不同提交。
+
+```mermaid
+flowchart TD
+    A[Actions 构建镜像] -->|通过 Docker Hub 发布| C[Vast.ai 启动容器]
+    C --> D{GPU 自检}
+    D -->|失败| E[停止启动，检查日志]
+    D -->|通过| F{代码同步}
+    G[GitHub · 默认 main] -->|浅同步| F
+    F -->|成功| H[Git 代码与镜像模型]
+    F -->|失败| I[回退镜像内 /app]
+    H --> J[HTTP 服务 · 容器端口 6006]
+    I --> J
+    classDef check fill:#165785,stroke:#739fc4,color:#fff
+    class D,F check
+    classDef result fill:#0b655f,stroke:#68b9ae,color:#fff
+    class J result
+    classDef warning fill:#874019,stroke:#d7a681,color:#fff
+    class E,I warning
 ```
 
-固定值：
-
-| 项目 | 值 |
+| 项目 | 默认值 |
 |---|---|
 | Docker Hub tag | `liudunxu/video-subtitle-remover:vast-gpu` |
 | Vast.ai 标签 | `video-subtitle-remover-api-mvp` |
-| 标签前缀 | `video-subtitle-remover-api-` |
-| 容器端口 | `6006` |
-| 默认磁盘 | 70GB |
-| 最低显存 | 12000MB |
-| 默认价格上限 | `$0.35/hr` |
-| 默认工作目录 | `/workspace/video_subtitle_remover_api` |
+| 管理范围 | 所有以 `video-subtitle-remover-api-` 开头的标签 |
+| 容器端口 | `6006/tcp`，公网端口由平台分配 |
+| 磁盘 / 最低显存 | 70 GB / 12000 MB |
+| 报价上限 | `$0.35/hr` |
+| 工作目录 | `/workspace/video_subtitle_remover_api` |
 
-凭证只通过环境变量或平台 secret 注入。不要把 `VAST_API_KEY`、Docker Hub token、`APP_GIT_TOKEN` 写入仓库、镜像、命令输出或文档。
+凭证只通过环境变量或平台 secret 注入。不要将 `VAST_API_KEY`、Docker Hub token、`APP_GIT_TOKEN` 写入仓库、镜像或日志。
 
 ## 2. 日常操作
 
-```bash
-export VAST_API_KEY='<your-key>'
+在仓库根目录使用已安装 `requests` 的 Python 环境。注入 `VAST_API_KEY` 后运行[管理脚本](../scripts/vast_ai_manager.py)。选择与删除约束见 [AGENTS.md](../AGENTS.md)。
 
-# 查看匹配实例及公网 URL
+```bash
+# 只读，先核对 ID、状态与公网地址
 python scripts/vast_ai_manager.py status
-
-# 有运行实例则复用；否则解析镜像 digest、选 offer、创建并验证
-python scripts/vast_ai_manager.py start
-
-# 查看容器日志
-python scripts/vast_ai_manager.py logs <instance_id>
-
-# 独立检查公网健康接口
-python scripts/vast_ai_manager.py health http://<public-ip>:<port>
 ```
 
-`start` 只选择 verified、可租、单 GPU、至少一个直接端口的 on-demand offer。默认按 RTX 3090 Ti → RTX 3090 → RTX 4090 搜索，并执行区域、CPU、价格和 known-good 排名；没有上限内 offer 会失败，不会自动加价。
-
-常用显式参数：
+确认需要启动服务后执行下一条命令。若有 `loading` 实例，先查该实例，避免在其尚未就绪时重复创建。
 
 ```bash
-python scripts/vast_ai_manager.py start \
-  --max-price 0.35 \
-  --disk 70 \
-  --min-vram-mb 12000 \
-  --show-logs
-
-# 0 表示禁用价格上限，只有明确接受价格风险时才使用
-python scripts/vast_ai_manager.py start --max-price 0
+python scripts/vast_ai_manager.py start
 ```
 
-成功标准必须同时满足：
+```mermaid
+flowchart TD
+    A{有运行实例？} -->|有| B[复用首个运行实例]
+    A -->|无| C[锁定镜像，筛选报价]
+    C -->|无合格报价| D[停止，不加价]
+    C -->|有合格报价| E[创建一台实例]
+    B --> F[复核 ID、标签和端口]
+    E --> F
+    F --> G{健康与 GPU 自检}
+    G -->|均通过| H[报告就绪与公网地址]
+    G -->|未通过| I[报错并检查计费状态]
+    classDef check fill:#165785,stroke:#739fc4,color:#fff
+    class A,G check
+    classDef result fill:#0b655f,stroke:#68b9ae,color:#fff
+    class H result
+    classDef warning fill:#874019,stroke:#d7a681,color:#fff
+    class D,I warning
+```
 
-1. `actual_status=running`；
-2. `6006/tcp` 已映射，公网 URL 可用；
-3. `GET /health` 返回 HTTP 200；
-4. Vast 日志包含 `GPU runtime check passed`。
+| 步骤 | 脚本行为 |
+|---|---|
+| 复用 | 优先核实已运行实例，无需访问 Docker Hub。验证失败时不另租替代实例 |
+| 选型 | 默认按 RTX 3090 Ti → RTX 3090 → RTX 4090 搜索。只选 verified、可租、单卡、显存和磁盘足够且有直接端口的 on-demand 报价，排除 CN |
+| 计价 | 按 `--disk` 申请的容量查询 `dph_total`，超过 `--max-price` 的报价不参与排名。默认上限 `$0.35/hr`，仅显式传 `0` 取消上限 |
+| 排名 | 优先已验证的 `machine_id`，再比较区域、CPU 等级、价格、可靠性和 CPU 核数。区域依次优先东南亚、东亚、其他亚洲和美洲 |
+| 就绪 | `actual_status=running` 且 `6006/tcp` 已映射。公网 `GET /health` 返回 HTTP 200 和 `ok=true`，近期日志中的最后一次 GPU 检查须为 `GPU runtime check passed` |
+| 记录 | 仅新建且通过验证的实例追加至 [known-good 记录](../scripts/vast_known_good.json)。复用时不重复写入，`--no-save-known-good` 可关闭写入 |
 
-满足后脚本才会把机器追加到 `scripts/vast_known_good.json`。使用 `--no-save-known-good` 可禁止写入。
+**创建结果不明确或验证失败时，实例可能仍在计费。** 先用 `status` 和平台控制台确认已有实例，再根据日志处理。脚本不会自动删除验证失败的实例。日志已经轮转时，需重新核实 GPU 自检结果。
+
+```bash
+# 将示例值换成 status 输出中的实际 ID 和地址
+INSTANCE_ID=12345678
+BASE_URL='http://192.0.2.1:12345'
+python scripts/vast_ai_manager.py logs "$INSTANCE_ID"
+python scripts/vast_ai_manager.py health "$BASE_URL"
+```
+
+单独执行 `health` 无需 API key，仅检查 HTTP 状态和 JSON 中的 `ok`。
 
 ## 3. 健康检查与版本核对
 
 ```bash
-curl --fail-with-body -sS http://<public-ip>:<port>/health
-curl --fail-with-body -sS http://<public-ip>:<port>/api/status
-curl --fail-with-body -sS http://<public-ip>:<port>/api/capabilities
+curl -fsS "$BASE_URL/health"
+curl -fsS "$BASE_URL/api/status"
+curl -fsS "$BASE_URL/api/capabilities"
 ```
 
-重点字段：
+| 检查目的 | 字段与判断 |
+|---|---|
+| 确认运行版本 | `/health` 或 `/api/status` 的 `runtime_commit_id` 是实际运行提交，`image_commit_id` 是镜像构建提交 |
+| 查明代码来源 | `runtime_source=git` 表示启动时同步成功，`image` 表示使用镜像代码。`unknown` 时结合启动日志核实 |
+| 确认任务归属 | `/api/capabilities` 提供 `job_store_id`。保存后在异步提交、查询和下载时传 `X-Job-Store-Id` |
+| 查看容量 | `/api/status` 的 `disk_free_gb` 是工作目录所在磁盘的余量。`active_jobs` 是内存进度记录数，可能包含已完成项，不能据此判断队列是否已清空 |
 
-- `runtime_source`：`git` 表示启动同步代码，`image` 表示回退镜像代码。
-- `runtime_commit_id`：当前实际运行提交。
-- `image_commit_id`：构建镜像时的提交。
-- `job_store_id`：异步工作目录标识，调用方应保存并通过 `X-Job-Store-Id` 核对。
-- `disk_free_gb` / `active_jobs`：容量和任务状态。
-
-`/health` 返回 200 只证明 HTTP 服务可用，不证明模型推理和输出正确；首次启动仍要检查 GPU 日志并执行 smoke test。
+`/health` 不执行实际模型推理。服务默认无认证，公网端口应限制来源，传输敏感视频前请配置 HTTPS 和访问控制。
 
 ## 4. 最小端到端验证
 
-使用短小的已知字幕视频，避免首次验证就提交长任务：
+在本地仓库使用 `test/test.mp4` 和 [jq](https://jqlang.org/)，`BASE_URL` 沿用上一步的实际公网地址。
 
 ```bash
-BASE_URL='http://<public-ip>:<port>'
-
 curl --fail-with-body -sS "$BASE_URL/api/remove-subtitle" \
-  -H 'X-Job-Id: vast-smoke-0001' \
   -F 'video=@test/test.mp4;type=video/mp4' \
-  -F 'payload={"options":{"mode":"sttn"}}' \
-  -o smoke-result.json
-
-curl --fail --location \
-  "$(jq -er '.download_url' smoke-result.json)" \
-  -o smoke-output.mp4
+  -F 'payload={"sub_area":[382,469,0,852],"options":{"mode":"sttn","ocr_preset":"fast"}}' \
+  -o smoke-result.json &&
+curl -fsSL "$(jq -er '.download_url' smoke-result.json)" -o smoke-output.mp4
 ```
 
-至少检查：
-
-- HTTP 状态和 `ok=true`，没有意外 `fallback_triggered`；
-- 输出可解码，分辨率、帧数、时长和音轨符合源视频；
-- 抽帧确认字幕确实被处理，不是原样返回或整区误擦；
-- 日志没有 GPU 回退、FFmpeg、清理或下载错误。
-
-异步接入还需验证提交后断连、相同 ID 重试、状态查询、下载和服务重启恢复，不能只测同步 200。
+1. 检查 `ok=true` 和 `fallback_triggered=false`，确认未触发整区重绘。
+2. 按[验收步骤](architecture.md#输出与验收)核对解码、分辨率、帧数、音轨和时长，抽帧检查换字、切镜与背景。
+3. 查看日志，排查 GPU 回退、FFmpeg、清理与下载错误。异步接入还需验证[同 ID 重试、查询、下载和重启恢复](api.md#异步擦除)。
 
 ## 5. 代码与镜像更新
 
-### 只修改 Python/文档等代码
+| 改动 | 生效方式 |
+|---|---|
+| 仅文档、图示或本地管理脚本 | 更新仓库或本地检出即可，无需重启远端服务 |
+| 服务 Python 代码，依赖不变 | 推送目标分支并重启实例，复核运行提交 |
+| 依赖、CUDA、模型、FFmpeg 或容器启动脚本 | 构建并发布新镜像，按新 digest 部署 |
 
-1. 推送目标提交到 `APP_GIT_URL` 的 `APP_GIT_REF`（默认 `main`）。
-2. 重启现有 Vast.ai 实例，使 entrypoint 重新同步。
-3. 核对 `runtime_source=git` 和 `runtime_commit_id`。
-4. 重跑健康检查、GPU 日志检查和必要 smoke test。
+### 只修改服务代码
 
-启动同步使用浅层、blobless + sparse checkout；`backend/models` 与 `backend/ffmpeg` 使用镜像内副本软链。GitHub 不可达或同步失败时服务回退镜像代码，因此“实例 running”不代表新代码已经生效。
+确认没有未完成的任务，推送目标提交后重启实例。核对 `runtime_source=git` 与 `runtime_commit_id`，重跑健康、GPU 日志和视频检查。
 
-可选环境：
+启动使用 blobless 浅克隆和 sparse checkout，排除 `backend/models`、`backend/ffmpeg`、`design` 和 `test`。模型与 FFmpeg 软链到镜像内的副本。同步失败时回退到 `/app`，这时即使健康检查通过也可能仍在运行旧代码。
 
-| 变量 | 默认/用途 |
+| 变量 | 默认值或用途 |
 |---|---|
 | `APP_GIT_REF` | `main` |
 | `APP_GIT_URL` | `https://github.com/liudunxu/video-subtitle-remover.git` |
 | `APP_CODE_DIR` | `/workspace/video-subtitle-remover` |
-| `APP_GIT_TOKEN` | 私有仓库可选 token，不得记录到日志 |
+| `APP_GIT_TOKEN` | 私有仓库可选令牌 |
 
 ### 修改依赖、CUDA、系统包或模型权重
 
-镜像使用 `requirements.txt` 和 `docker/Dockerfile.gpu` 中的固定版本。重建后确认 `ffmpeg`、`ffprobe` 和 `libx264` 可用，OpenCV 使用 PaddleX 依赖的同一份 `opencv-contrib-python`。LaMa 与 ProPainter 权重首次使用时从分片合并，模型目录需可写。长片还要按 [Glyph 磁盘估算](glyph_pipeline.md#资源与验证边界) 预留临时空间。
-
-分发镜像或提供商业服务前，核对第三方代码与权重许可，特别是 [ProPainter 非商业使用限制](../licenses/ProPainter.txt)。
-
-必须重建并发布镜像，然后创建或重建实例使用新 digest。仅重启不会更新这些 baked 内容。
-
-手动构建：
+镜像依赖见 [requirements.txt](../requirements.txt) 和 [Dockerfile.gpu](../docker/Dockerfile.gpu)。在具备 NVIDIA 容器运行环境的 Linux amd64 主机上可本地试跑。
 
 ```bash
 docker build -f docker/Dockerfile.gpu \
   -t liudunxu/video-subtitle-remover:vast-gpu .
-
-docker run --gpus all -p 6006:6006 \
+docker run --rm --gpus all -p 127.0.0.1:6006:6006 \
   liudunxu/video-subtitle-remover:vast-gpu
 ```
 
-GitHub Actions 工作流为 `.github/workflows/vast-gpu-dockerhub.yml`，需要 secrets：
+确认 `ffmpeg`、`ffprobe` 和 `libx264` 可用，OpenCV 使用 PaddleX 依赖的同一份 `opencv-contrib-python`。LaMa 与 ProPainter 权重首次使用时从分片合并，模型目录需可写。长片按 [Glyph 磁盘估算](glyph_pipeline.md#资源与验证边界) 预留空间。
 
-- `DOCKERHUB_USERNAME`
-- `DOCKERHUB_TOKEN`
+发布前核对第三方代码与权重许可，特别是 [ProPainter 非商业使用限制](../licenses/ProPainter.txt)。配置 GitHub Actions secrets `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`，手动触发 `Build Vast GPU API Image to Docker Hub`，同时发布指定 tag 和带 Git SHA 的 tag。
 
-手动触发 `Build Vast GPU API Image to Docker Hub`，可覆盖镜像名和 tag。工作流同时发布指定 tag 和带 Git SHA 的 tag。Vast.ai 创建时管理脚本优先把浮动 tag 解析为 linux/amd64 digest，避免缓存导致版本不一致。
+新建时脚本默认把 tag 解析为 linux/amd64 镜像 digest。`start` 会优先复用已运行实例，重启也不会切换镜像。更换镜像前先保存结果并确认目标实例，部署后重新核对 `image_commit_id`。
 
 ## 6. 停止与止损
+
+**先下载所需结果，再用 `status` 确认全部匹配实例均可销毁。**
 
 ```bash
 python scripts/vast_ai_manager.py stop
 ```
 
-这是破坏性操作：会删除所有标签以 `video-subtitle-remover-api-` 开头的实例，包括 running、loading 和 stopped。其他服务不得共用该前缀。脚本会在删除前复核标签，结束后重新查询；操作者应核对输出的实例 ID 和“无残留”结果。
+脚本删除所有标签以 `video-subtitle-remover-api-` 开头的实例，包括 running、loading 和 stopped。其他服务不得共用该前缀。脚本删除前复核 ID 和标签，结束后重新查询。核对输出中的删除 ID 与剩余匹配项。
 
-任务文件默认只保留在工作目录中，非活跃目录 TTL 默认 6 小时；实例销毁后无法依赖该磁盘恢复任务。调用方需要自行保存必要结果，不能等实例销毁后再下载。
+任务目录默认在非活跃后保留 6 小时。实例销毁后不能依赖该磁盘恢复任务。
 
 ## 7. 常见问题
 
-### 实例 running，但 `/health` 不通
-
-- 核对 Vast `6006/tcp` 的公网 HostPort，不要直接访问公网 6006。
-- 查看日志，确认服务监听 `0.0.0.0:6006`。
-- 模型初始化、代码同步或 GPU 自检失败都可能导致端口未就绪。
-
-### 日志显示 `GPU runtime check failed`
-
-检查 Torch、PaddlePaddle、ONNX Runtime 是否都看到 CUDA。`VSR_REQUIRE_GPU=1` 时应让启动失败，不要改成 CPU 继续作为“成功”。
-
-### 新版本没有生效
-
-比较 `runtime_commit_id` 与目标提交、`runtime_source` 与预期来源。若回退为 `image`，检查 GitHub 连通性、`APP_GIT_URL/REF` 和私有仓库 token。
-
-### 异步任务重启后变成 `unknown`
-
-这是有意的保守行为：原 `running` 任务不会自动重跑。先核查原输出和外部副作用，再决定是否使用新任务；`unknown`、404 或实例不可达都不能证明任务未执行。
-
-### 磁盘或下载异常
-
-检查 `/api/status` 的磁盘余量和 `vsr_disk_low` 日志。Glyph 需要磁盘映射掩膜和输出余量；上传、排队、运行及打开中的下载受清理保护，但实例磁盘本身不是持久存储。
+| 现象 | 处理 |
+|---|---|
+| 实例 running 但健康检查失败 | 使用 `6006/tcp` 对应的公网 HostPort，确认容器监听 `0.0.0.0:6006`，查看代码同步与启动日志 |
+| GPU 自检失败 | 检查 Torch、PaddlePaddle、ONNX Runtime 的 CUDA 支持和 PaddleOCR、PaddleX 导入。保留 `VSR_REQUIRE_GPU=1` |
+| 版本与预期不符 | 核对运行提交、镜像提交和代码来源。回退时检查 GitHub 连通性、分支、仓库 URL 和私有仓库权限 |
+| 重启后任务为 `unknown` | 原运行任务不自动重跑。先查原输出与影响，再决定是否重新提交。参阅[恢复表](api.md#队列与恢复) |
+| 磁盘或下载异常 | 检查 `disk_free_gb`、`vsr_disk_low` 日志和任务目录。核对原工作目录标识与文件保留时间 |

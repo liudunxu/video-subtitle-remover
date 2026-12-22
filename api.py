@@ -9,7 +9,6 @@ import subprocess
 import tempfile
 import threading
 import time
-import traceback
 import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
 from http import HTTPStatus
@@ -19,7 +18,7 @@ from urllib.parse import quote, unquote, urlparse
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
-from async_jobs import STATE_NAME, AsyncJobs, JobConflict, ResultUncertain, valid_state
+from async_jobs import STATE_NAME, AsyncJobs, JobConflict, ResultUncertain, exception_frames, valid_state
 
 
 # Mitigate Paddle CUDNN non-deterministic failures on repeated runs
@@ -77,6 +76,8 @@ _DOWNLOAD_COUNTS: dict = {}
 # Unlike progress records, a synchronous request remains active until its
 # handler returns, including upload, GPU-lock waiting and silent processing.
 _SYNC_ACTIVE_COUNTS: dict = {}
+# A second request revokes the creator's right to remove the whole directory.
+_SYNC_EXCLUSIVE: set = set()
 # Per-job throttle for stdout PROGRESS lines: {job_id: (phase, 10%-bucket)}.
 # We only print on phase change, every 10% within a phase, or on terminal
 # states — keeps the api-server log readable during long removals.
@@ -673,6 +674,14 @@ def _maybe_json_field(value):
         return value
 
 
+def _input_path(job_dir, filename):
+    # Outputs derive from the input stem. Give replays their own stem too.
+    with _DOWNLOAD_LOCK:
+        if job_dir.name in _SYNC_ACTIVE_COUNTS and job_dir.name not in _SYNC_EXCLUSIVE:
+            return job_dir / (uuid.uuid4().hex + Path(filename).suffix)
+    return job_dir / filename
+
+
 def _read_multipart(handler, job_dir):
     body_size = _content_length(handler)
     if body_size > MAX_UPLOAD_BYTES:
@@ -741,8 +750,8 @@ def _read_multipart(handler, job_dir):
             return
         if field_name not in {"video", "file", "video_file"}:
             raise RequestError(HTTPStatus.BAD_REQUEST, f"Unsupported file field: {field_name}")
-        target_path = job_dir / _safe_filename(filename.decode("utf-8", "replace"), "input.mp4")
-        part["file"] = target_path.open("wb")
+        target_path = _input_path(job_dir, _safe_filename(filename.decode("utf-8", "replace")))
+        part["file"] = target_path.open("xb")
         part["file_path"] = target_path
 
     def on_part_data(data, start, end):
@@ -818,6 +827,7 @@ def _read_multipart(handler, job_dir):
         if part["file"] is not None and not part["file"].closed:
             part["file"].close()
 
+    payload.pop("_uploaded_video_path", None)
     if uploaded_path is not None:
         payload["_uploaded_video_path"] = str(uploaded_path)
     return payload
@@ -829,13 +839,15 @@ def _read_payload(handler, job_dir=None):
         if job_dir is None:
             raise RequestError(HTTPStatus.INTERNAL_SERVER_ERROR, "job_dir is required for multipart uploads")
         return _read_multipart(handler, job_dir)
-    return _read_json(handler)
+    payload = _read_json(handler)
+    payload.pop("_uploaded_video_path", None)
+    return payload
 
 
 def _download_http_url(video_url, target_path):
     """Download a video file from `video_url` to `target_path`. Retries on
     transient 5xx (CDN / origin hiccups) up to 3 times with short backoff.
-    4xx and connection errors are not retried — they're permanent.
+    Connection failures also retry. HTTP 4xx responses fail immediately.
 
     Catches urllib.error.HTTPError (e.g. HTTP 530 from the file CDN) and
     converts to a clean RequestError with the upstream status code in the
@@ -927,7 +939,7 @@ def _stage_video(video_url, job_dir, filename_hint):
     parsed = urlparse(video_url)
     if parsed.scheme in ("http", "https"):
         source_name = _safe_filename(Path(parsed.path).name, filename_hint)
-        target_path = job_dir / source_name
+        target_path = _input_path(job_dir, source_name)
         _download_http_url(video_url, target_path)
         return target_path
 
@@ -941,7 +953,7 @@ def _stage_video(video_url, job_dir, filename_hint):
     if not source_path.is_file():
         raise RequestError(HTTPStatus.BAD_REQUEST, f"Local video does not exist: {source_path}")
 
-    target_path = job_dir / _safe_filename(source_path.name, filename_hint)
+    target_path = _input_path(job_dir, _safe_filename(source_path.name, filename_hint))
     if source_path.resolve() != target_path.resolve():
         shutil.copy2(source_path, target_path)
     return target_path
@@ -2310,7 +2322,7 @@ def _pad_video_duration(video_path, target_duration, timeout=600):
             )
         print(f"INFO: _pad_video_duration: padded {pad_seconds:.3f}s via freeze-frame concat (main body stream-copied)")
     except Exception as concat_exc:
-        print(f"WARN: _pad_video_duration: concat pad failed ({concat_exc}); falling back to tpad re-encode")
+        print(f"WARN: _pad_video_duration: concat pad failed ({type(concat_exc).__name__}); falling back to tpad re-encode")
         if padded_path.is_file():
             try:
                 padded_path.unlink()
@@ -2463,7 +2475,7 @@ def _run_rectangle_remover(video_path, area, options, refine_area, progress_call
                 _report(phase_label, 0.0, "detector_peek")
                 peek_list = remover.sub_detector.find_subtitle_frame_no(sub_remover=remover)
             except Exception as peek_exc:
-                print(f"WARN: detector peek failed ({type(peek_exc).__name__}: {peek_exc}), proceeding without fallback")
+                print(f"WARN: detector peek failed ({type(peek_exc).__name__}), proceeding without fallback")
                 peek_list = None
             if peek_list is not None and len(peek_list) == 0:
                 if not options.get("empty_detection_full_inpaint", False):
@@ -2532,7 +2544,7 @@ def _run_rectangle_remover(video_path, area, options, refine_area, progress_call
             break
         except Exception as run_exc:
             if attempt == 0 and _is_cudnn_error(run_exc):
-                print(f"WARNING: CUDNN error on attempt 1: {run_exc}. Clearing GPU cache and retrying...")
+                print(f"WARNING: CUDNN error on attempt 1: {type(run_exc).__name__}. Clearing GPU cache and retrying...")
                 _clear_gpu_cache()
                 continue
             raise
@@ -3402,7 +3414,7 @@ def _process_removal(payload, job_id, job_dir, started_at, request_id, make_down
         except Exception as detect_exc:
             print(
                 f"WARN: job={job_id} auto area detection failed "
-                f"({type(detect_exc).__name__}: {detect_exc}); proceeding with full frame"
+                f"({type(detect_exc).__name__}); proceeding with full frame"
             )
 
     def _job_progress(phase, percent, stage=""):
@@ -3741,6 +3753,7 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
                     _SYNC_ACTIVE_COUNTS[job_id] -= 1
                     if not _SYNC_ACTIVE_COUNTS[job_id]:
                         _SYNC_ACTIVE_COUNTS.pop(job_id)
+                        _SYNC_EXCLUSIVE.discard(job_id)
             del self._protected_sync_jobs
 
     def _protect_sync_dir(self, job_id, job_dir):
@@ -3751,11 +3764,26 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
             try:
                 job_dir.mkdir(parents=True, exist_ok=False)
             except FileExistsError:
-                # Preserve the synchronous API's existing replay behaviour.
-                pass
+                _SYNC_EXCLUSIVE.discard(job_id)
+            else:
+                _SYNC_EXCLUSIVE.add(job_id)
+
+    def _discard_sync_dir(self, job_dir):
+        if job_dir is None:
+            return
+        with _async_manager().lock, _DOWNLOAD_LOCK:
+            if job_dir.name in _SYNC_EXCLUSIVE and not _DOWNLOAD_COUNTS.get(job_dir.name):
+                shutil.rmtree(job_dir, ignore_errors=True)
+
+    def _send_sync_failure(self, job_dir, exc):
+        error_type = type(exc).__name__
+        print(f"ERROR job={job_dir.name} error_type={error_type} frames={exception_frames(exc)}", flush=True)
+        self._discard_sync_dir(job_dir)
+        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {
+            "error": "Internal server error", "error_type": error_type, "job_id": job_dir.name,
+        })
 
     def _handle_sync_removal(self):
-
         started_at = time.time()
         _sweep_stale_job_dirs()
         # job_id is provided by the caller (e.g. the dub web app) so it can
@@ -3804,30 +3832,18 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
             # and left the client with a connection reset / no HTTP body.
             # Send a real response so the dub web app can surface the
             # upstream cause to the user.
-            try:
-                if job_dir is not None and job_dir.exists():
-                    shutil.rmtree(job_dir, ignore_errors=True)
-            except Exception:
-                pass
+            self._discard_sync_dir(job_dir)
             self._send_json(exc.status, {"error": exc.message})
             return
         except ConnectionError as exc:
             # 客户端上传途中断开——客户端/网络问题，非服务端故障
             # （对齐 OmniVoice 的 499，区别于服务端 502）。
-            try:
-                if job_dir is not None and job_dir.exists():
-                    shutil.rmtree(job_dir, ignore_errors=True)
-            except Exception:
-                pass
-            print(f"WARNING job={job_id} client disconnected during upload: {type(exc).__name__}: {exc}")
+            self._discard_sync_dir(job_dir)
+            print(f"WARNING job={job_id} client disconnected during upload: {type(exc).__name__}")
             self._send_json(499, {"error": "client disconnected during upload"})
             return
         except Exception as exc:
-            try:
-                if job_dir is not None and job_dir.exists():
-                    shutil.rmtree(job_dir, ignore_errors=True)
-            except Exception:
-                pass
+            self._discard_sync_dir(job_dir)
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid request body: {exc}"})
             return
         if not job_id and isinstance(payload, dict):
@@ -3865,33 +3881,11 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
                 pass
             self._send_json(exc.status, {"error": exc.message})
         except Exception as exc:
-            # Print the full traceback to BOTH stderr (default) and stdout
-            # (where PROGRESS lines live) so the operator can see the
-            # failure next to the progress trail in journalctl / docker
-            # logs / a tty. Also tag it with the job id for grep.
-            tb_text = traceback.format_exc()
-            print(
-                f"ERROR job={job_id} {type(exc).__name__}: {exc}\n{tb_text}",
-                flush=True,
-            )
             try:
                 _set_job_progress(job_id, "error", 0.0, type(exc).__name__)
             except Exception:
                 pass
-            try:
-                if job_dir.exists():
-                    shutil.rmtree(job_dir, ignore_errors=True)
-            except Exception:
-                pass
-            self._send_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                {
-                    "error": str(exc),
-                    "error_type": type(exc).__name__,
-                    # traceback 只打在服务端日志里，不回传给调用方（信息泄露）
-                    "job_id": job_id,
-                },
-            )
+            self._send_sync_failure(job_dir, exc)
 
     def _handle_detect_subtitle_area(self):
         started_at = time.time()
@@ -3937,45 +3931,15 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
             )
             self._send_json(HTTPStatus.OK, result)
         except RequestError as exc:
-            try:
-                if job_dir.exists():
-                    shutil.rmtree(job_dir, ignore_errors=True)
-            except Exception:
-                pass
+            self._discard_sync_dir(job_dir)
             self._send_json(exc.status, {"error": exc.message})
         except ConnectionError as exc:
             # 客户端上传途中断开（对齐 OmniVoice 的 499，非服务端故障）
-            try:
-                if job_dir.exists():
-                    shutil.rmtree(job_dir, ignore_errors=True)
-            except Exception:
-                pass
-            print(f"WARNING job={job_id} client disconnected during upload: {type(exc).__name__}: {exc}")
+            self._discard_sync_dir(job_dir)
+            print(f"WARNING job={job_id} client disconnected during upload: {type(exc).__name__}")
             self._send_json(499, {"error": "client disconnected during upload"})
         except Exception as exc:
-            # Print the full traceback to BOTH stderr (default) and stdout
-            # (where PROGRESS lines live) so the operator can see the
-            # failure next to the progress trail in journalctl / docker
-            # logs / a tty. Also tag it with the job id for grep.
-            tb_text = traceback.format_exc()
-            print(
-                f"ERROR job={job_id} {type(exc).__name__}: {exc}\n{tb_text}",
-                flush=True,
-            )
-            try:
-                if job_dir.exists():
-                    shutil.rmtree(job_dir, ignore_errors=True)
-            except Exception:
-                pass
-            self._send_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                {
-                    "error": str(exc),
-                    "error_type": type(exc).__name__,
-                    # traceback 只打在服务端日志里，不回传给调用方（信息泄露）
-                    "job_id": job_id,
-                },
-            )
+            self._send_sync_failure(job_dir, exc)
 
     def _handle_download(self, path):
         # Legacy synchronous clients do not send a store ID. Async clients do,
@@ -4055,15 +4019,16 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, fmt, *args):
-        # Skip the high-frequency /api/progress/<job_id> poll requests so the
-        # access log stays readable. Other endpoints still log normally.
-        try:
-            if self.path.startswith("/api/progress/"):
-                return
-        except Exception:
-            pass
-        print(f"{self.address_string()} - {fmt % args}")
+    def log_request(self, code="-", size="-"):
+        # The default request line can include signed URLs and uploaded filenames.
+        if getattr(self, "path", "").startswith("/api/progress/"):
+            return
+        method = self.command if self.command in ("GET", "POST") else "other"
+        print(f"{self.address_string()} - {method} status={code}")
+
+    def log_error(self, fmt, *args):
+        # BaseHTTPRequestHandler includes raw request bytes in protocol errors.
+        print(f"{self.address_string()} - HTTP protocol error")
 
 
 def main(argv=None):

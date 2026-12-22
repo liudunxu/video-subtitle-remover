@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="960" height="190" viewBox="0 0 960 190" role="img" aria-labelledby="title desc">
+  <title id="title">Glyph subtitle removal, illustrated</title>
+  <desc id="desc">The same landscape with a burned-in caption, its OCR box, the stroke mask on black, and the reconstructed landscape.</desc>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#79b9d1"/><stop offset=".55" stop-color="#ffe1b2"/><stop offset="1" stop-color="#ef9982"/>
+    </linearGradient>
+    <linearGradient id="lake" x2="0" y2="1">
+      <stop stop-color="#92cbd1"/><stop offset="1" stop-color="#24717f"/>
+    </linearGradient>
+    <clipPath id="frame"><rect width="198" height="112" rx="7"/></clipPath>
+    <g id="landscape" clip-path="url(#frame)">
+      <path fill="url(#sky)" d="M0 0H198V112H0Z"/>
+      <circle cx="130" cy="43" r="20" fill="#fff7de"/>
+      <path fill="#668ba1" d="M0 48 48 22 89 50 103 45 127 60 162 36 198 54V80H0Z"/>
+      <path fill="#3c697d" d="M0 33 36 55 55 46 117 72 155 59 198 32V84H0Z"/>
+      <path fill="url(#lake)" d="M0 72H198V112H0Z"/>
+      <path stroke="#ffeac6" stroke-linecap="round" d="M115 74h27m-22 3h12m-4 3h15m-29 4h24m-10 4h12m-21 5h24"/>
+      <path fill="#21495b" d="M0 48 25 58 42 65 86 77H0ZM198 54 154 77 198 82Z"/>
+      <path fill="#123449" d="M0 74 53 86 91 112H0ZM198 79 163 93 121 112H198Z"/>
+      <path fill="none" stroke="#264761" stroke-width="1.4" d="M71 21q5 0 8 4 2-5 8-6m8 12q3 0 5 3 2-4 6-4"/>
+    </g>
+    <text id="caption" x="99" y="96" text-anchor="middle" font-family="Arial, sans-serif" font-size="17" font-weight="700" fill="white">At sunset</text>
+    <g id="input">
+      <use xlink:href="#landscape"/>
+      <use xlink:href="#caption" paint-order="stroke" stroke="#122436" stroke-width="3.5" stroke-linejoin="round"/>
+    </g>
+    <path id="arrow" d="M0 0H20M13-7l7 7-7 7" fill="none" stroke="#8facc2" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </defs>
+  <rect width="960" height="190" rx="13" fill="#10273b"/>
+  <g transform="translate(21 21)">
+    <use xlink:href="#input"/>
+    <use xlink:href="#arrow" x="209" y="56"/>
+    <use xlink:href="#input" x="240"/>
+    <rect x="291" y="77" width="96" height="26" rx="2" fill="none" stroke="#66ffd1" stroke-width="2.5"/>
+    <use xlink:href="#arrow" x="449" y="56"/>
+    <rect x="480" width="198" height="112" rx="7" fill="#040b12" stroke="#405467"/>
+    <use xlink:href="#caption" x="480" stroke="white" stroke-width="1.8"/>
+    <use xlink:href="#arrow" x="689" y="56"/>
+    <use xlink:href="#landscape" x="720"/>
+    <g font-family="Arial, sans-serif" font-weight="600" font-size="20" text-anchor="middle" fill="#f1f8ff">
+      <text x="99" y="146">Input</text><text x="339" y="146">OCR</text>
+      <text x="579" y="146">Glyph mask</text><text x="819" y="146">Output</text>
+    </g>
+  </g>
+</svg>

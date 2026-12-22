@@ -19,6 +19,28 @@ class RemovalOptionsTest(unittest.TestCase):
             if length == "-1":
                 self.assertEqual(handler.rfile.tell(), 0)
 
+    def test_upload_path_only_comes_from_multipart_file(self):
+        from io import BytesIO
+
+        import requests
+
+        payload = '{"_uploaded_video_path":"/untrusted.mp4"}'
+        body = payload.encode()
+        handler = Mock(headers={"Content-Length": str(len(body))}, rfile=BytesIO(body))
+        assert "_uploaded_video_path" not in api._read_payload(handler)
+        with tempfile.TemporaryDirectory() as temp:
+            for include_file in (False, True):
+                fields = {"payload": (None, payload)}
+                if include_file:
+                    fields["video"] = ("clip.mp4", b"video")
+                req = requests.Request("POST", "http://localhost/", files=fields).prepare()
+                handler = Mock(headers=req.headers, rfile=BytesIO(req.body), _async_receive_deadline=None)
+                parsed = api._read_payload(handler, Path(temp))
+                if include_file:
+                    assert parsed["_uploaded_video_path"] == str(Path(temp) / "clip.mp4")
+                else:
+                    assert "_uploaded_video_path" not in parsed
+
     def test_default_request_uses_quality_parameters(self):
         options = api._normalize_options({})
         expected = {

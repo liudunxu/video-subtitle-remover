@@ -2,21 +2,23 @@
 
 # Video Subtitle Remover
 
-Remove burned-in subtitles from video with a local CLI or an HTTP service. The service supports synchronous requests and a persistent asynchronous queue. It can locate the subtitle band automatically or use coordinates from the original video. For removable subtitle tracks, use a container tool to drop the track without repainting video frames.
+Remove **burned-in subtitles** from a video. Use the [CLI](#cli) for local files or the [HTTP service](#http-api) for automatic area discovery, stroke masks and persistent jobs. For a separate subtitle track, drop the track with a container tool.
 
-[HTTP API](docs/api.md) · [Glyph pipeline](docs/glyph_pipeline.md) · [Vast.ai runbook](docs/vast_ai_gpu_service_runbook_zh.md) · [Contributor guidelines](AGENTS.md) (in Chinese)
+[Install](#install) · [Architecture](docs/architecture.md) · [API reference](docs/api.md) · [Glyph pipeline](docs/glyph_pipeline.md) · [Vast.ai runbook](docs/vast_ai_gpu_service_runbook_zh.md) · [Contributing](AGENTS.md) (guides in Chinese)
+
+[![Illustrated Glyph workflow from a captioned frame through OCR and a stroke mask to a reconstructed frame](docs/diagrams/removal.svg)](docs/glyph_pipeline.md)
+
+*Illustration of the optional Glyph workflow. OCR locates the text and Glyph masks its strokes. The default mode uses expanded rectangles.*
 
 ## Choose a starting point
 
-| Footage or goal | Start with | Trade-off |
-|---|---|---|
-| General use | API default `mode=sttn` or CLI `sttn-det` | OCR locates text. STTN repairs expanded rectangles. Check foreground objects near the letters. |
-| Known subtitle band, lower latency | Supply `sub_area` and `ocr_preset=fast` | Skips area discovery and crops the OCR input vertically. Return to `default` if small characters disappear from detection. |
-| White letters with dark outlines on textured backgrounds | `mode=sttn` and `mask_strategy=glyph` | A tighter stroke mask costs additional scans and temporary disk space. |
-| Brief or rapidly changing captions | `ocr_sample_step=1` | Runs OCR on every frame. |
-| Obscure text | `mode=blur_cover` | Local blur remains visible. |
+- **General use**  Start with the API default `mode=sttn` or CLI `sttn-det`. STTN repairs expanded OCR rectangles.
+- **Known band**  Set `sub_area` and `ocr_preset=fast` to skip area discovery and crop OCR input. Switch back to `default` if OCR misses small text.
+- **White captions with dark outlines**  Use `mode=sttn` and `mask_strategy=glyph`. Narrower masks need extra scans and temporary space.
+- **Rapid changes**  Set `ocr_sample_step=1` to run OCR on every frame at a higher cost.
+- **Obscure text**  Use `mode=blur_cover` for visible local blur.
 
-Test a clip containing caption changes, cuts and motion. Colored or translucent text, moving backgrounds and titles can lead to missed or unwanted edits. Refinement, residual cleanup and verification blur are off by default. Try them individually. Check the [license terms](#credits-and-licenses) before using ProPainter.
+Colored or translucent text, moving backgrounds and titles can lead to missed or unwanted edits. Refinement, residual cleanup and verification blur are off by default. Try them individually. Check the [license terms](#credits-and-licenses) before using ProPainter.
 
 ## Install
 
@@ -30,7 +32,22 @@ ffprobe -version
 uv sync --python 3.12 --extra cpu
 ```
 
-Choose one hardware extra. Replace `cpu` with `macos` for Apple Silicon, `cuda12` for NVIDIA CUDA 12.6 or `directml` for Windows AMD/Intel GPUs. The commands below use `--no-sync` to keep the installed extra. See [pyproject.toml](pyproject.toml) for versions and indexes.
+Choose **one** hardware extra in place of `cpu`. The following commands use `--no-sync` to keep it installed. See [pyproject.toml](pyproject.toml) for versions and package indexes.
+
+| Platform | `--extra` | Entry points |
+|---|---|---|
+| Linux CPU | `cpu` | CLI and HTTP |
+| Linux with NVIDIA CUDA 12.6 | `cuda12` | CLI and HTTP, recommended for GPU serving |
+| Apple Silicon | `macos` | CLI and HTTP, Glyph runs on CPU |
+| Windows AMD / Intel GPU | `directml` | Native CLI. For HTTP, install the Linux environment under WSL2. |
+
+The HTTP queue requires POSIX file locks. The service accepts server paths and remote URLs without authentication. Bind to localhost and configure authentication, network isolation and upload limits before exposing it externally.
+
+For a quick setup check, extract 12 frames and use `preview.mp4` in place of `test/test.mp4` below. Use a longer clip with caption changes, motion and cuts to assess quality.
+
+```bash
+ffmpeg -n -ss 0.8 -i test/test.mp4 -t 0.48 -c:v libx264 -preset fast -crf 16 -c:a aac preview.mp4
+```
 
 ## CLI
 
@@ -47,7 +64,7 @@ Repeat `-c YMIN YMAX XMIN XMAX` to select multiple regions. For example, use `-c
 uv run --no-sync vsr-api --host 127.0.0.1 --port 6006
 ```
 
-In a second terminal, run the example below. It uses [jq](https://jqlang.org/) to read the download URL. The region uses `[ymin, ymax, xmin, xmax]` in original pixels measured from the top left. Omit `sub_area` for automatic area discovery.
+In a second terminal, run the example below. It uses [jq](https://jqlang.org/) to read the download URL. The region uses `[ymin, ymax, xmin, xmax]` in original pixels measured from the top left.
 
 ```bash
 BASE=http://127.0.0.1:6006
@@ -57,29 +74,21 @@ curl -fsS "$BASE/api/capabilities"
 curl --fail-with-body -sS "$BASE/api/remove-subtitle" \
   -F 'video=@test/test.mp4;type=video/mp4' \
   -F 'payload={"sub_area":[382,469,0,852],"options":{"mode":"sttn","ocr_preset":"fast"}}' \
-  -o result.json
-curl -fSL "$(jq -er '.download_url' result.json)" -o cleaned.mp4
+  -o result.json &&
+  curl -fsSL "$(jq -er '.download_url' result.json)" -o cleaned.mp4
 ```
 
-A synchronous request waits for the queue and processing. For longer jobs, submit asynchronously. This example uses Glyph for white outlined captions.
-
-```bash
-STORE=$(curl -fsS "$BASE/api/capabilities" | jq -er '.job_store_id')
-curl --fail-with-body -sS "$BASE/api/jobs/remove-subtitle" \
-  -H "X-Job-Store-Id: $STORE" \
-  -H 'X-Job-Id: episode-0001' \
-  -F 'video=@input.mp4;type=video/mp4' \
-  -F 'payload={"options":{"mode":"sttn","mask_strategy":"glyph"}}'
-curl -fsS -H "X-Job-Store-Id: $STORE" "$BASE/api/jobs/episode-0001"
-```
-
-When the status is `succeeded`, append the top-level `download_url` path to `BASE` to download the file. Keep the `job_store_id` and job ID. Query the same job after a disconnect. IDs can be reused after expiration and cleanup. See the [API contract](docs/api.md) for retries, empty detections and errors.
+The example region fits the 852×480 sample. Adjust it for your footage or omit `sub_area` for automatic discovery. Synchronous requests wait for the processing lock and final output. **For long videos, use [asynchronous submission and download](docs/api.md#异步擦除).** Save the job ID and store ID to resume polling after a disconnect.
 
 ## Output and deployment
 
-- Edited video uses H.264 at the original resolution and a constant frame rate. The muxer preserves the full first audio track and relative A/V start, copying AAC and transcoding other codecs to AAC. Check sync on VFR sources. Glyph copies the source when it finds no editable strokes and reports `no_editable_glyphs`.
-- NVIDIA CUDA is recommended for serving. Glyph falls back to CPU on other devices. The unauthenticated API accepts server paths and remote URLs. Restrict network access and configure authentication, isolation and upload limits before exposing it externally.
-- See the [Vast.ai runbook](docs/vast_ai_gpu_service_runbook_zh.md) for the GPU image and instance lifecycle. Rebuild the image after dependency, system or model changes. The manager's `stop` command destroys all matching instances.
+| Situation | Next step |
+|---|---|
+| Check the subtitle region first | [Detect the area](docs/api.md#区域检测) and inspect `sub_area`. |
+| Synchronous STTN returns 422 | Check the region before adjusting OCR. See the [decision flow](docs/architecture.md#从选区到掩膜). |
+| Glyph returns the original video | Check `processing.skipped_reason` and the [audit](docs/glyph_pipeline.md#审计与排障). |
+| Verify A/V sync | Edited output uses H.264 CFR and preserves the full first audio track and relative start offset. [Check timing](docs/architecture.md#输出与验收) on variable-frame-rate sources. |
+| Deploy a GPU service | Review the [image and startup flow](docs/vast_ai_gpu_service_runbook_zh.md). The manager’s `stop` command destroys all matching instances. |
 
 ## Development and verification
 
@@ -89,7 +98,7 @@ uv run --no-sync vsr-api --help
 uv run --no-sync vsr-cli --help
 ```
 
-The regression suite needs no pretrained weights. Compare the same footage, region, device and model. Separate cold-start costs from the median of repeated runs. Compare `ffprobe -v error -show_streams cleaned.mp4` with the source for resolution, frame count, stream offsets and duration. Inspect the first and last frame, outlines, occlusions and flicker. For Glyph, compare `masks_sha256` and `jobs` in the audit JSON.
+The regression suite needs no pretrained weights. After changing the pipeline, compare quality, processing time and resource use on real footage. For Glyph, compare `masks_sha256` and `jobs` in the audit JSON.
 
 ## Credits and licenses
 
