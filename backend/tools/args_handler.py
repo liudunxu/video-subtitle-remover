@@ -1,5 +1,4 @@
 import argparse
-from enum import Enum
 
 from .constant import InpaintMode
 

@@ -1,10 +1,13 @@
-import os
-import sys
+import csv
 import ctypes
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
 
 import cv2
 import numpy as np
-from fsplit.filesplit import Filesplit
 
 video_extensions = {
     '.mp4', '.m4a', '.m4v', '.f4v', '.f4a', '.m4b', '.m4r', '.f4b', '.mov',
@@ -37,12 +40,28 @@ def is_video_or_image(filename):
     # 检查扩展名是否在定义的视频或图片文件后缀集合中
     return file_extension in video_extensions or file_extension in image_extensions
 
-def merge_big_file_if_not_exists(dir, file, man_filename = None):
-    if file not in os.listdir(dir):
-        fs = Filesplit()
-        if man_filename is not None:
-            fs.man_filename = man_filename
-        fs.merge(input_dir=dir)
+def merge_big_file_if_not_exists(directory, filename):
+    """Publish the bundled binary only after every part has been copied."""
+    directory = Path(directory)
+    target = directory / filename
+    if target.is_file():
+        return
+    with (directory / 'fs_manifest.csv').open(encoding='utf-8', newline='') as manifest:
+        parts = list(csv.DictReader(manifest))
+    if not parts:
+        raise ValueError(f'Empty split file manifest for {filename}')
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        merged = Path(tmp) / filename
+        with merged.open('wb') as output:
+            for part in parts:
+                name = part['filename']
+                if not name or Path(name).name != name or part['encoding'] or part['header']:
+                    raise ValueError(f'Invalid binary part for {filename}')
+                with (directory / name).open('rb') as source:
+                    shutil.copyfileobj(source, output, length=1024 * 1024)
+                    if source.tell() != int(part['filesize']):
+                        raise ValueError(f'Incorrect file size for {name}')
+        merged.replace(target)
 
 def get_readable_path(path):
     if sys.platform != 'win32':

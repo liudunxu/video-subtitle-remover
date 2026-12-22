@@ -11,7 +11,7 @@ import threading
 import time
 import traceback
 import uuid
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,7 +19,7 @@ from urllib.parse import quote, unquote, urlparse
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
-from async_jobs import ACTIVE_STATUSES, STATE_NAME, AsyncJobs, JobConflict, ResultUncertain, valid_state
+from async_jobs import STATE_NAME, AsyncJobs, JobConflict, ResultUncertain, valid_state
 
 
 # Mitigate Paddle CUDNN non-deterministic failures on repeated runs
@@ -243,7 +243,7 @@ def _patch_numpy_compat():
         "str": str,
         "int0": np.intp,
     }.items():
-        if not hasattr(np, name):
+        if name not in vars(np):
             setattr(np, name, value)
 
 
@@ -627,7 +627,7 @@ def _normalize_refine_area(payload):
     return None
 
 
-def _read_json(handler):
+def _content_length(handler):
     content_length = handler.headers.get("Content-Length")
     if content_length is None:
         raise RequestError(HTTPStatus.LENGTH_REQUIRED, "Content-Length is required")
@@ -635,12 +635,23 @@ def _read_json(handler):
         body_size = int(content_length)
     except ValueError:
         raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
+    if body_size < 0:
+        raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
+    return body_size
+
+
+def _read_json(handler):
+    body_size = _content_length(handler)
     if body_size > MAX_BODY_BYTES:
         raise RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body is too large")
 
     raw_body = handler.rfile.read(body_size)
+    if len(raw_body) != body_size:
+        raise RequestError(HTTPStatus.BAD_REQUEST, "Incomplete JSON body")
     try:
         payload = json.loads(raw_body.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise RequestError(HTTPStatus.BAD_REQUEST, "JSON body must use UTF-8") from exc
     except json.JSONDecodeError as exc:
         raise RequestError(HTTPStatus.BAD_REQUEST, f"Invalid JSON: {exc.msg}")
     if not isinstance(payload, dict):
@@ -663,13 +674,7 @@ def _maybe_json_field(value):
 
 
 def _read_multipart(handler, job_dir):
-    content_length = handler.headers.get("Content-Length")
-    if content_length is None:
-        raise RequestError(HTTPStatus.LENGTH_REQUIRED, "Content-Length is required")
-    try:
-        body_size = int(content_length)
-    except ValueError:
-        raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
+    body_size = _content_length(handler)
     if body_size > MAX_UPLOAD_BYTES:
         limit_mb = MAX_UPLOAD_BYTES // 1024 // 1024
         raise RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"Upload exceeds {limit_mb} MB")
@@ -681,7 +686,7 @@ def _read_multipart(handler, job_dir):
     # cgi.FieldStorage 在 Python 3.13 已移除，改用 python-multipart 流式
     # 解析：文件字段边收边写盘，普通字段驻留内存，整个视频不进内存。
     try:
-        from multipart.multipart import MultipartParser, parse_options_header
+        from python_multipart.multipart import MultipartParser, parse_options_header
     except ImportError as exc:
         raise RequestError(
             HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -1014,7 +1019,6 @@ def _run_lama_area_remover(remover, area):
     import cv2
     import numpy as np
     from backend import config
-    from backend.inpaint.lama_inpaint import LamaInpaint
     from backend.tools.inpaint_tools import create_mask
 
     if area is not None:
@@ -1026,31 +1030,21 @@ def _run_lama_area_remover(remover, area):
     ymin = max(0, min(remover.frame_height - 1, int(ymin)))
     ymax = max(ymin + 1, min(remover.frame_height, int(ymax)))
     mask = create_mask(remover.mask_size, [(xmin, xmax, ymin, ymax)])
-    feathered_mask = cv2.GaussianBlur(mask.astype(np.float32), (0, 0), 2.0)
-    feathered_3ch = np.stack([feathered_mask] * 3, axis=-1)
-    lama_inpaint = LamaInpaint()
-    frame_no = 0
-    while remover.video_cap.isOpened():
-        ret, frame = remover.video_cap.read()
-        if not ret or frame is None:
-            break
-        frame_no += 1
-        if config.LAMA_SUPER_FAST:
-            inpainted = cv2.inpaint(frame, mask, 3, cv2.INPAINT_TELEA)
-        else:
-            inpainted = lama_inpaint(frame, mask)
-        frame = (feathered_3ch * inpainted.astype(np.float32) + (1.0 - feathered_3ch) * frame.astype(np.float32)).astype(np.uint8)
-        remover.video_writer.write(frame)
-        if remover.frame_count:
-            remover.progress_total = int(100 * frame_no / remover.frame_count)
-    remover.video_cap.release()
-    remover.video_writer.release()
-    remover.merge_audio_to_video()
-    if os.path.exists(remover.video_temp_file.name):
-        try:
-            os.remove(remover.video_temp_file.name)
-        except OSError:
-            pass
+    alpha = cv2.GaussianBlur(mask.astype(np.float32) / 255, (0, 0), 2.0)[:, :, None]
+    with remover.video_output():
+        frame_no = 0
+        while remover.video_cap.isOpened():
+            ret, frame = remover.video_cap.read()
+            if not ret or frame is None:
+                break
+            frame_no += 1
+            if config.LAMA_SUPER_FAST:
+                inpainted = cv2.inpaint(frame, mask, 3, cv2.INPAINT_TELEA)
+            else:
+                inpainted = remover.lama_inpaint.inpaint(frame, mask)
+            remover.video_writer.write((alpha * inpainted + (1 - alpha) * frame).astype(np.uint8))
+            if remover.frame_count:
+                remover.progress_total = int(100 * frame_no / remover.frame_count)
 
 
 def _padded_ocr_coords(coords, image_height, y_pad):
@@ -1065,9 +1059,21 @@ def _padded_ocr_coords(coords, image_height, y_pad):
     return padded
 
 
-def _build_padded_subtitle_detector(base_cls, video_path, area, y_pad, **kwargs):
-    detector = base_cls(str(video_path), sub_area=area, **kwargs)
-    pad = max(0, int(y_pad or 0))
+def _removal_detector(video_path, area, options):
+    from backend.main import SubtitleDetect
+
+    preset = options["ocr_preset"]
+    thresholds = {} if preset == "default" else {
+        key: value for key, value in _OCR_PRESETS[preset].items() if key.startswith("det_")
+    }
+    detector = SubtitleDetect(
+        str(video_path), sub_area=area,
+        bbox_min_inside_ratio=options["bbox_min_inside_ratio"],
+        ocr_sample_step=options["ocr_sample_step"],
+        crop_to_band=preset in ("fast", "turbo"),
+        **thresholds,
+    )
+    pad = options["ocr_bbox_y_pad"]
     if pad <= 0:
         return detector
 
@@ -1166,7 +1172,7 @@ def _uses_multiline_auto_strategy(options):
     return str(options.get("ocr_preset") or "") == _MULTILINE_AUTO_OCR_PRESET
 
 
-def _run_blur_cover(video_path, area, options, ocr_preset=None):
+def _run_blur_cover(video_path, area, options):
     """模糊覆盖模式：自动检测字幕位置并应用高斯模糊。
 
     Tunable parameters (all optional in `options`):
@@ -1184,51 +1190,17 @@ def _run_blur_cover(video_path, area, options, ocr_preset=None):
     _patch_numpy_compat()
     import cv2
     import numpy as np
-    from backend.main import SubtitleDetect, SubtitleRemover
+    from backend.main import SubtitleRemover
 
     blur_kernel = max(3, int(options.get("blur_kernel") or 51))
     if blur_kernel % 2 == 0:
         blur_kernel += 1
     blur_passes = max(1, int(options.get("blur_passes") or 2))
-    blur_pad = max(0, int(options.get("blur_pad") or 24))
-    blur_feather = max(0, int(options.get("blur_feather") or 20))
-    blur_temporal_window = max(0, int(options.get("blur_temporal_window") or 3))
-    ocr_bbox_y_pad = max(0, int(options.get("ocr_bbox_y_pad") or 0))
-
-    ocr_preset_name = _normalize_ocr_preset_name(options.get("ocr_preset"))
-    det_db_thresh = None
-    det_db_box_thresh = None
-    det_limit_side_len = None
-    if ocr_preset_name != "default" and ocr_preset:
-        det_db_thresh = ocr_preset.get("det_db_thresh")
-        det_db_box_thresh = ocr_preset.get("det_db_box_thresh")
-        det_limit_side_len = ocr_preset.get("det_limit_side_len")
-
-    print(
-        f"INFO: _run_blur_cover ocr_preset={ocr_preset_name}, "
-        f"kernel={blur_kernel}, passes={blur_passes}, pad={blur_pad}, "
-        f"feather={blur_feather}, temporal_window={blur_temporal_window}, "
-        f"ocr_bbox_y_pad={ocr_bbox_y_pad}"
-    )
-
-    # Step 1: 使用 SubtitleRemover 查找字幕帧和位置
+    blur_pad = max(0, int(options.get("blur_pad", 24)))
+    blur_feather = max(0, int(options.get("blur_feather", 20)))
+    blur_temporal_window = max(0, int(options.get("blur_temporal_window", 3)))
     remover = SubtitleRemover(str(video_path), sub_area=area)
-    detector_kwargs = {
-        "bbox_min_inside_ratio": options.get("bbox_min_inside_ratio", 1.0),
-        "ocr_sample_step": options.get("ocr_sample_step", 0),
-    }
-    if det_db_thresh is not None:
-        detector_kwargs.update({
-            "det_db_thresh": det_db_thresh,
-            "det_db_box_thresh": det_db_box_thresh,
-            "det_limit_side_len": det_limit_side_len,
-        })
-    # 始终注入检测器：blur_cover 直接访问 remover.sub_detector，默认
-    # preset + 无 y_pad 时不注入会 AttributeError 被当成"检测失败"，
-    # 静默退回原视频。
-    remover.sub_detector = _build_padded_subtitle_detector(
-        SubtitleDetect, video_path, area, ocr_bbox_y_pad, **detector_kwargs
-    )
+    remover.sub_detector = _removal_detector(video_path, area, options)
 
     # 查找字幕位置（检测可能因 CUDNN 失败；失败或为空时默认 422 让调用方
     # 感知字幕未被处理，blur_cover_allow_passthrough=true 才回退原视频）
@@ -1236,18 +1208,14 @@ def _run_blur_cover(video_path, area, options, ocr_preset=None):
 
     def _passthrough_or_raise(message):
         remover.video_cap.release()
-        remover.video_writer.release()
         if not allow_passthrough:
             raise RequestError(
                 HTTPStatus.UNPROCESSABLE_ENTITY,
                 f"{message}（如需原样返回原视频，设置 blur_cover_allow_passthrough=true）",
             )
         print(f"WARNING: {message}; blur_cover_allow_passthrough=true, returning original video")
-        # 直接复制原视频（复制件自带音轨；不要再调
-        # merge_audio_to_video——它会把 0 帧的空临时视频合并覆盖掉好文件）
-        import shutil
-        shutil.copy2(video_path, remover.video_out_name)
-        return Path(remover.video_out_name)
+        shutil.copy2(video_path, remover.video_out_path)
+        return Path(remover.video_out_path)
 
     try:
         sub_list = remover.sub_detector.find_subtitle_frame_no(sub_remover=remover)
@@ -1256,97 +1224,67 @@ def _run_blur_cover(video_path, area, options, ocr_preset=None):
     if not sub_list:
         return _passthrough_or_raise("blur_cover OCR 未在字幕区域内检测到字幕，视频未做任何模糊处理")
 
-    # Step 1.5: Temporal smoothing of detected box positions to reduce
-    # frame-to-frame flicker when the detector jitters. Boxes from
-    # frames within `blur_temporal_window` of the current frame are merged
-    # into one smoothed box, then expanded by the merge of all boxes'
-    # extents so the blur covers the union. Empty frames inherit the
-    # previous smoothed box.
-    sorted_frames = sorted(sub_list.keys())
-    smoothed_by_frame: dict[int, list[tuple[int, int, int, int]]] = {}
-    for idx, fn in enumerate(sorted_frames):
-        if blur_temporal_window <= 0:
-            smoothed_by_frame[fn] = sub_list[fn]
-            continue
-        window_start = max(0, idx - blur_temporal_window)
-        window_end = min(len(sorted_frames) - 1, idx + blur_temporal_window)
-        merged_x1 = min(
-            box[0] for j in range(window_start, window_end + 1)
-            for box in sub_list[sorted_frames[j]]
-        )
-        merged_y1 = min(
-            box[1] for j in range(window_start, window_end + 1)
-            for box in sub_list[sorted_frames[j]]
-        )
-        merged_x2 = max(
-            box[2] for j in range(window_start, window_end + 1)
-            for box in sub_list[sorted_frames[j]]
-        )
-        merged_y2 = max(
-            box[3] for j in range(window_start, window_end + 1)
-            for box in sub_list[sorted_frames[j]]
-        )
-        smoothed_by_frame[fn] = [(merged_x1, merged_y1, merged_x2, merged_y2)]
-    sub_list = smoothed_by_frame
+    # All detectors return (xmin, xmax, ymin, ymax).
+    sorted_frames = sorted(sub_list)
+    if blur_temporal_window:
+        smoothed = {}
+        for idx, fn in enumerate(sorted_frames):
+            nearby = sorted_frames[max(0, idx-blur_temporal_window):idx+blur_temporal_window+1]
+            xs, xe, ys, ye = zip(*(box for j in nearby for box in sub_list[j]))
+            smoothed[fn] = [(min(xs), max(xe), min(ys), max(ye))]
+        sub_list = smoothed
 
     print(f"INFO: _run_blur_cover detected subtitles on {len(sorted_frames)} frames (smoothed)")
 
     # Step 2: 模糊处理（优化：2 次高斯 + 羽化，省掉慢的双边滤波）
     frame_no = 0
     feather_cache: dict[tuple[int, int], np.ndarray] = {}
-    while remover.video_cap.isOpened():
-        ret, frame = remover.video_cap.read()
-        if not ret or frame is None:
-            break
-        frame_no += 1
-        boxes = sub_list.get(frame_no)
-        if boxes:
-            for (xmin, ymin, xmax, ymax) in boxes:
-                # 确保坐标在范围内
-                x1 = max(0, int(xmin))
-                x2 = min(frame.shape[1], int(xmax))
-                y1 = max(0, int(ymin))
-                y2 = min(frame.shape[0], int(ymax))
-                if x2 > x1 and y2 > y1:
-                    # 扩大模糊区域
-                    x1_pad = max(0, x1 - blur_pad)
-                    x2_pad = min(frame.shape[1], x2 + blur_pad)
-                    y1_pad = max(0, y1 - blur_pad)
-                    y2_pad = min(frame.shape[0], y2 + blur_pad)
-                    roi = frame[y1_pad:y2_pad, x1_pad:x2_pad].copy()
-                    # 多次高斯模糊（OpenCV 内部用 separable filter）
-                    for _ in range(blur_passes):
-                        roi = cv2.GaussianBlur(roi, (blur_kernel, blur_kernel), 0)
-                    # 羽化边缘：渐变 mask 让融合更自然
-                    h, w = roi.shape[:2]
-                    cache_key = (h, w)
-                    mask = feather_cache.get(cache_key)
-                    if mask is None:
-                        mask = np.ones((h, w), dtype=np.float32)
-                        if blur_feather * 2 < h and blur_feather * 2 < w:
-                            mask[:blur_feather, :] *= np.linspace(0, 1, blur_feather)[:, np.newaxis]
-                            mask[-blur_feather:, :] *= np.linspace(1, 0, blur_feather)[:, np.newaxis]
-                            mask[:, :blur_feather] *= np.linspace(0, 1, blur_feather)[np.newaxis, :]
-                            mask[:, -blur_feather:] *= np.linspace(1, 0, blur_feather)[np.newaxis, :]
-                        feather_cache[cache_key] = mask
-                    roi = (
-                        roi.astype(np.float32) * mask[:, :, np.newaxis]
-                        + frame[y1_pad:y2_pad, x1_pad:x2_pad].astype(np.float32) * (1 - mask[:, :, np.newaxis])
-                    ).astype(np.uint8)
-                    frame[y1_pad:y2_pad, x1_pad:x2_pad] = roi
-        remover.video_writer.write(frame)
-        if remover.frame_count:
-            remover.progress_total = int(100 * frame_no / remover.frame_count)
+    with remover.video_output():
+        while remover.video_cap.isOpened():
+            ret, frame = remover.video_cap.read()
+            if not ret or frame is None:
+                break
+            frame_no += 1
+            boxes = sub_list.get(frame_no)
+            if boxes:
+                for (xmin, xmax, ymin, ymax) in boxes:
+                    # 确保坐标在范围内
+                    x1 = max(0, int(xmin))
+                    x2 = min(frame.shape[1], int(xmax))
+                    y1 = max(0, int(ymin))
+                    y2 = min(frame.shape[0], int(ymax))
+                    if x2 > x1 and y2 > y1:
+                        # 扩大模糊区域
+                        x1_pad = max(0, x1 - blur_pad)
+                        x2_pad = min(frame.shape[1], x2 + blur_pad)
+                        y1_pad = max(0, y1 - blur_pad)
+                        y2_pad = min(frame.shape[0], y2 + blur_pad)
+                        roi = frame[y1_pad:y2_pad, x1_pad:x2_pad].copy()
+                        # 多次高斯模糊（OpenCV 内部用 separable filter）
+                        for _ in range(blur_passes):
+                            roi = cv2.GaussianBlur(roi, (blur_kernel, blur_kernel), 0)
+                        # 羽化边缘：渐变 mask 让融合更自然
+                        h, w = roi.shape[:2]
+                        cache_key = (h, w)
+                        mask = feather_cache.get(cache_key)
+                        if mask is None:
+                            mask = np.ones((h, w), dtype=np.float32)
+                            if 0 < blur_feather * 2 < min(h, w):
+                                mask[:blur_feather, :] *= np.linspace(0, 1, blur_feather)[:, np.newaxis]
+                                mask[-blur_feather:, :] *= np.linspace(1, 0, blur_feather)[:, np.newaxis]
+                                mask[:, :blur_feather] *= np.linspace(0, 1, blur_feather)[np.newaxis, :]
+                                mask[:, -blur_feather:] *= np.linspace(1, 0, blur_feather)[np.newaxis, :]
+                            feather_cache[cache_key] = mask
+                        roi = (
+                            roi.astype(np.float32) * mask[:, :, np.newaxis]
+                            + frame[y1_pad:y2_pad, x1_pad:x2_pad].astype(np.float32) * (1 - mask[:, :, np.newaxis])
+                        ).astype(np.uint8)
+                        frame[y1_pad:y2_pad, x1_pad:x2_pad] = roi
+            remover.video_writer.write(frame)
+            if remover.frame_count:
+                remover.progress_total = int(100 * frame_no / remover.frame_count)
 
-    remover.video_cap.release()
-    remover.video_writer.release()
-    remover.merge_audio_to_video()
-    if os.path.exists(remover.video_temp_file.name):
-        try:
-            os.remove(remover.video_temp_file.name)
-        except OSError:
-            pass
-    return Path(remover.video_out_name)
+    return Path(remover.video_out_path)
 
 
 def _text_trace_mask(mask_frame, target_frame, area, options):
@@ -1423,6 +1361,48 @@ def _text_trace_mask(mask_frame, target_frame, area, options):
     return full_mask
 
 
+@contextmanager
+def _postprocess_output(cap, source, output, fps, size, audio_source=None):
+    """Delay encoding until the first edit. Replay the untouched prefix once."""
+    import cv2
+    from backend.tools.ffmpeg_cli import mux_audio_onto_video
+    from backend.tools.video_io import FFmpegVideoWriter
+
+    with tempfile.TemporaryDirectory() as folder:
+        silent = Path(folder) / "silent.mp4"
+        writer = None
+        count = 0
+
+        def write(frame, changed=False):
+            nonlocal writer, count
+            if changed and writer is None:
+                writer = FFmpegVideoWriter(str(silent), fps, size, crf=12, preset="veryfast")
+                if count:
+                    prefix = cv2.VideoCapture(str(source))
+                    try:
+                        for _ in range(count):
+                            ok, original = prefix.read()
+                            if not ok:
+                                raise RuntimeError("Incomplete video prefix during post-processing")
+                            writer.write(original)
+                    finally:
+                        prefix.release()
+            if writer is not None:
+                writer.write(frame)
+            count += 1
+
+        try:
+            yield write
+        finally:
+            cap.release()
+            if writer is not None:
+                writer.release()
+        if not count:
+            raise RuntimeError("No frames decoded during post-processing")
+        if writer is not None:
+            mux_audio_onto_video(silent, audio_source or source, output)
+
+
 def _run_text_trace_refine(video_path, mask_source_path, area, options, progress_callback=None, start_percent=70.0, end_percent=95.0):
     """Refine STTN output frame-by-frame using a CPU text-trace mask + cv2.inpaint.
 
@@ -1433,7 +1413,6 @@ def _run_text_trace_refine(video_path, mask_source_path, area, options, progress
     """
     _patch_numpy_compat()
     import cv2
-    import tempfile
 
     def _report(percent, stage="inpainting"):
         if progress_callback is None:
@@ -1455,33 +1434,7 @@ def _run_text_trace_refine(video_path, mask_source_path, area, options, progress
         src_cap.release()
         raise RequestError(HTTPStatus.INTERNAL_SERVER_ERROR, "Text-trace refinement: invalid video dimensions")
 
-    mask_cap = cv2.VideoCapture(str(mask_source_path))
-    temp_video = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
-    temp_video.close()
-    # 中间文件直接写成 libx264（crf 12），而不是 cv2 mp4v + 后续 ffmpeg
-    # crf20 转码：少一代有损编码，且后面的音频合并可以 -c:v copy。
-    from backend.tools.video_io import FFmpegVideoWriter
-    try:
-        writer = FFmpegVideoWriter(temp_video.name, fps, (width, height), crf=12, preset="veryfast")
-    except Exception as writer_exc:
-        src_cap.release()
-        if mask_cap.isOpened():
-            mask_cap.release()
-        try:
-            os.remove(temp_video.name)
-        except OSError:
-            pass
-        raise RequestError(
-            HTTPStatus.INTERNAL_SERVER_ERROR,
-            f"Text-trace refinement: cannot open video writer ({writer_exc})",
-        )
-
-    output_path = Path(str(video_path)).with_name(Path(str(video_path)).stem + "_refined.mp4").resolve()
-    if output_path.is_file():
-        try:
-            output_path.unlink()
-        except OSError:
-            pass
+    output_path = Path(video_path).with_name(Path(video_path).stem + "_refined.mp4")
     # The refine loop is CPU-bound (cv2.inpaint is a pure-Python-callable
     # OpenCV op that releases the GIL). Run it across a thread pool sized
     # to the host's CPU count, with a bounded in-flight buffer so peak
@@ -1568,10 +1521,6 @@ def _run_text_trace_refine(video_path, mask_source_path, area, options, progress
     )
 
     chunk_depth = max(max_workers * 2, 8)
-    executor = ThreadPoolExecutor(
-        max_workers=max_workers,
-        thread_name_prefix="text-trace-inpaint",
-    )
     pending = []  # list of (frame_no, future) in submit order
     frame_no = 0
     last_reported = -1
@@ -1584,14 +1533,13 @@ def _run_text_trace_refine(video_path, mask_source_path, area, options, progress
         print(f"INFO: text_trace_refine: frame filter active ({len(frame_filter)} multiline frames)")
 
     def _drain_buffer():
-        """Wait for in-order futures and write them out. Returns the
-        last reported percent after this drain pass."""
+        """Write completed frames in submission order."""
         nonlocal last_reported, refined_frames
         for fno, fut in pending:
             refined, changed = fut.result()
             if changed:
                 refined_frames += 1
-            writer.write(refined)
+            write(refined, changed)
             if frame_count > 0:
                 current_pct = int(100 * (fno) / frame_count)
                 if current_pct != last_reported:
@@ -1599,7 +1547,13 @@ def _run_text_trace_refine(video_path, mask_source_path, area, options, progress
                     last_reported = current_pct
         pending.clear()
 
-    try:
+    with (
+        _postprocess_output(src_cap, video_path, output_path, fps, (width, height), mask_source_path) as write,
+        ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="text-trace-inpaint") as executor,
+        ExitStack() as stack,
+    ):
+        mask_cap = cv2.VideoCapture(str(mask_source_path))
+        stack.callback(mask_cap.release)
         _report(0.0, "starting")
         while True:
             ret, frame = src_cap.read()
@@ -1610,7 +1564,8 @@ def _run_text_trace_refine(video_path, mask_source_path, area, options, progress
             if not mask_ret or mask_frame is None or mask_frame.shape[:2] != frame.shape[:2]:
                 mask_frame = frame
             if frame_filter and frame_no not in frame_filter:
-                writer.write(frame)
+                _drain_buffer()
+                write(frame)
                 if frame_count > 0:
                     current_pct = int(100 * frame_no / frame_count)
                     if current_pct != last_reported:
@@ -1622,51 +1577,7 @@ def _run_text_trace_refine(video_path, mask_source_path, area, options, progress
             if len(pending) >= chunk_depth:
                 _drain_buffer()
         _drain_buffer()
-    finally:
-        src_cap.release()
-        if mask_cap.isOpened():
-            mask_cap.release()
-        writer.release()
-        executor.shutdown(wait=True, cancel_futures=False)
-
-    if frame_no == 0:
-        try:
-            os.remove(temp_video.name)
-        except OSError:
-            pass
-        raise RequestError(HTTPStatus.INTERNAL_SERVER_ERROR, "Text-trace refinement: no frames decoded from input")
-
-    if refined_frames == 0:
-        # 整段视频没有任何帧被修边改动——直接沿用上一步的输出，
-        # 不再产出一代无谓的重编码（保画质也省一次 mux）。
-        try:
-            os.remove(temp_video.name)
-        except OSError:
-            pass
-        print("INFO: text_trace_refine: 0 frames changed; keeping upstream output unchanged")
-        return Path(video_path)
-
-    # Mux source audio onto the refined video. The temp file is already
-    # libx264 (FFmpegVideoWriter crf 12), so the video stream is copied
-    # without another lossy generation; audio is stream-copied when the
-    # source is AAC and transcoded to AAC 320k otherwise.
-    try:
-        _mux_audio_onto_video(temp_video.name, mask_source_path, output_path, timeout=600)
-        print("INFO: text_trace_refine: audio mux succeeded")
-    except Exception as mux_exc:
-        raise RequestError(
-            HTTPStatus.INTERNAL_SERVER_ERROR,
-            f"Text-trace refinement: failed to mux audio ({mux_exc})",
-        ) from mux_exc
-    finally:
-        try:
-            os.remove(temp_video.name)
-        except OSError:
-            pass
-
-    if not output_path.is_file():
-        raise RequestError(HTTPStatus.INTERNAL_SERVER_ERROR, "Text-trace refinement did not create an output file")
-    return output_path
+    return output_path if refined_frames else Path(video_path)
 
 
 def _run_post_verify_blur(video_path, area, options, progress_callback=None, start_percent=95.0, end_percent=99.0):
@@ -1686,11 +1597,10 @@ def _run_post_verify_blur(video_path, area, options, progress_callback=None, sta
     _patch_numpy_compat()
     import cv2
     import numpy as np
-    import tempfile
-    from backend.main import SubtitleDetect
+    from backend.tools.subtitle_detect import SubtitleDetect
 
     sample_every = max(1, int(options.get("post_verify_blur_sample_every") or 5))
-    boundary = max(0, int(options.get("post_verify_blur_boundary") or 3))
+    boundary = max(0, int(options.get("post_verify_blur_boundary", 3)))
     # 0.30 -> 0.70 -> 0.40 -> 0.85: user goal is "blur any residual"
     # not "give up when there's a lot". The old guard misfired on
     # text-dense videos (lectures, integral chinese subtitles) where
@@ -1706,14 +1616,14 @@ def _run_post_verify_blur(video_path, area, options, progress_callback=None, sta
     if blur_kernel % 2 == 0:
         blur_kernel += 1
     # 8 -> 16: 横向 pad 也加大,避免 blur 区域的边缘还能描出字幕的左右边。
-    blur_pad = max(0, int(options.get("post_verify_blur_pad") or 16))
+    blur_pad = max(0, int(options.get("post_verify_blur_pad", 16)))
     # Y 方向再额外加 20px——字幕上下沿(中文笔画的撇捺、英文的 g/j/p
     # 下伸部分)经常超出 OCR 检测出的 bbox,纯横向 pad 不够吃。
-    blur_pad_y = blur_pad + int(options.get("post_verify_blur_pad_y_extra") or 20)
+    blur_pad_y = blur_pad + int(options.get("post_verify_blur_pad_y_extra", 20))
     # 多次叠加 + 一次 median pre-pass(median 能把细笔画"侵蚀"掉,然后
     # Gaussian 再把残余抹匀)。3 次 Gaussian 是经验值,再多收益递减。
     blur_passes = max(1, int(options.get("post_verify_blur_passes") or 3))
-    median_kernel = max(0, int(options.get("post_verify_blur_median_kernel") or 21))
+    median_kernel = max(0, int(options.get("post_verify_blur_median_kernel", 21)))
     if median_kernel > 0 and median_kernel % 2 == 0:
         median_kernel += 1
 
@@ -1852,157 +1762,98 @@ def _run_post_verify_blur(video_path, area, options, progress_callback=None, sta
     # detected bbox regions.
     src_cap.release()
     src_cap = cv2.VideoCapture(str(video_path))
-    temp_video = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
-    temp_video.close()
-    # 中间文件直接写 libx264（crf 12），避免 cv2 mp4v + 后续转码的额外
-    # 有损代际；Phase 4 合并音频时视频流可直接 -c:v copy。
-    from backend.tools.video_io import FFmpegVideoWriter
-    try:
-        writer = FFmpegVideoWriter(temp_video.name, fps, (width, height), crf=12, preset="veryfast")
-    except Exception as writer_exc:
-        src_cap.release()
-        try:
-            os.remove(temp_video.name)
-        except OSError:
-            pass
-        raise RequestError(
-            HTTPStatus.INTERNAL_SERVER_ERROR,
-            f"verify_blur: cannot open writer ({writer_exc})",
-        )
-    output_path = Path(str(video_path)).with_name(Path(str(video_path)).stem + "_verified_blur.mp4").resolve()
-    if output_path.is_file():
-        try:
-            output_path.unlink()
-        except OSError:
-            pass
-
+    output_path = Path(video_path).with_name(Path(video_path).stem + "_verified_blur.mp4")
     frame_no = 0
     blurred_count = 0
-    while True:
-        ret, frame = src_cap.read()
-        if not ret or frame is None:
-            break
-        frame_no += 1
-        if frame_no in candidate_set:
-            # Use cached Phase 1 coords for sampled hit frames — skip
-            # redundant PaddleOCR detection (saves ~20ms/frame on GPU).
-            if frame_no in sampled_coords:
-                coords = sampled_coords[frame_no]
-            else:
-                crop = frame[ay_min:ay_max, ax_min:ax_max]
-                try:
-                    coords = detector.detect_subtitle(crop)
-                except Exception:
-                    coords = []
-                # Validity-only filter. See Phase 1 comment for why the
-                # earlier 50%-of-crop sanity check was wrong.
-                coords = [
-                    (xmin, xmax, ymin, ymax)
-                    for (xmin, xmax, ymin, ymax) in coords
-                    if 0 <= xmin < xmax and 0 <= ymin < ymax
-                ]
-            # Aggregate area floor: drop frames whose total bbox area
-            # is below a "this is just noise" threshold. 2% balances:
-            # - real residual subtitles easily clear it (typical
-            #   600x40 = 24000px ≈ 4.7% of 1080x477 sub_area)
-            # - PaddleOCR halo / single-glyph false positives are
-            #   well under 2% and get correctly dropped
-            # Earlier values: 5% (too strict — dropped short single-
-            # line subs around 600x40 ≈ 4.6%), 0.5% (too lax — let
-            # halo noise through).
-            crop_h = ay_max - ay_min
-            crop_w = ax_max - ax_min
-            total_bbox_area = sum(
-                (xmax - xmin) * (ymax - ymin)
-                for (xmin, xmax, ymin, ymax) in coords
-            )
-            if crop_h * crop_w > 0 and total_bbox_area < 0.02 * crop_h * crop_w:
-                coords = []
-            for (xmin, xmax, ymin, ymax) in coords:
-                # coords are in crop-local coords; convert to full-frame.
-                # 同时把 blur 范围钳在 sub_area 内,避免 blur_pad 扩到
-                # sub_area 之外 — 用户说"只检测标的框里的文字框",
-                # blur 也要只作用在标的框里。
-                fxmin = max(ax_min, ax_min + xmin - blur_pad)
-                fxmax = min(ax_max, ax_min + xmax + blur_pad)
-                fymin = max(ay_min, ay_min + ymin - blur_pad_y)
-                fymax = min(ay_max, ay_min + ymax + blur_pad_y)
-                if fxmax <= fxmin or fymax <= fymin:
-                    continue
-                roi = frame[fymin:fymax, fxmin:fxmax]
-                # 先 median 一次把细笔画"侵蚀"掉,再 Gaussian 多次叠加抹匀
-                # 残余色块。比单次大 kernel Gaussian 更能消除字形痕迹。
-                if median_kernel >= 3 and min(roi.shape[:2]) >= median_kernel:
-                    roi = cv2.medianBlur(roi, median_kernel)
-                blurred_roi = roi
-                for _ in range(blur_passes):
-                    blurred_roi = cv2.GaussianBlur(blurred_roi, (blur_kernel, blur_kernel), 0)
-                # Hard ROI replacement leaves a visible rectangular patch on
-                # some footage. Feather only the bbox edge; the center remains
-                # fully blurred so residual text is still suppressed.
-                h, w = roi.shape[:2]
-                feather_px = min(12, max(0, min(h, w) // 4))
-                if feather_px > 0:
-                    alpha = np.ones((h, w), dtype=np.float32)
-                    ramp = np.linspace(0.0, 1.0, feather_px, dtype=np.float32)
-                    alpha[:feather_px, :] *= ramp[:, np.newaxis]
-                    alpha[-feather_px:, :] *= ramp[::-1, np.newaxis]
-                    alpha[:, :feather_px] *= ramp[np.newaxis, :]
-                    alpha[:, -feather_px:] *= ramp[::-1][np.newaxis, :]
-                    frame_roi = frame[fymin:fymax, fxmin:fxmax].astype(np.float32)
-                    blended = (
-                        blurred_roi.astype(np.float32) * alpha[:, :, np.newaxis]
-                        + frame_roi * (1.0 - alpha[:, :, np.newaxis])
-                    ).astype(np.uint8)
-                    frame[fymin:fymax, fxmin:fxmax] = blended
+    with _postprocess_output(src_cap, video_path, output_path, fps, (width, height)) as write:
+        while True:
+            ret, frame = src_cap.read()
+            if not ret or frame is None:
+                break
+            frame_no += 1
+            changed = False
+            if frame_no in candidate_set:
+                # Use cached Phase 1 coords for sampled hit frames — skip
+                # redundant PaddleOCR detection (saves ~20ms/frame on GPU).
+                if frame_no in sampled_coords:
+                    coords = sampled_coords[frame_no]
                 else:
-                    frame[fymin:fymax, fxmin:fxmax] = blurred_roi
-            if coords:
-                blurred_count += 1
-        writer.write(frame)
-        if frame_no % 30 == 0:
-            _report(50.0 + 50.0 * frame_no / frame_count, "ocr_blurring")
-    src_cap.release()
-    writer.release()
-    print(
-        f"INFO: post_verify_blur: blurred {blurred_count} frame(s) at PaddleOCR-detected bbox regions"
-    )
-    if blurred_count == 0:
-        # 候选帧最终都没产生 blur——沿用上一步的输出，不多产一代重编码。
-        try:
-            os.remove(temp_video.name)
-        except OSError:
-            pass
-        print("INFO: post_verify_blur: 0 frames blurred; keeping upstream output unchanged")
-        return Path(video_path)
-
-    # Phase 4: mux audio. 旧实现引用不存在的 backend.config.USE_H264，
-    # 每次都在构造 merge_cmd 时 AttributeError，被 except 吞掉后把无音轨的
-    # temp 视频复制为输出——一开 post_verify_blur 就丢音频。现在视频流
-    # -c:v copy（temp 已是 libx264），音轨按 codec copy 或转 AAC。
-    try:
-        _mux_audio_onto_video(temp_video.name, video_path, output_path, timeout=600)
-        print("INFO: post_verify_blur: audio mux succeeded")
-    except Exception as mux_exc:
-        # 不在这里回退成无声视频——抛错让上游保留带音轨的原输出。
-        try:
-            os.remove(temp_video.name)
-        except OSError:
-            pass
-        raise RequestError(
-            HTTPStatus.INTERNAL_SERVER_ERROR,
-            f"verify_blur: failed to mux audio ({mux_exc})",
-        ) from mux_exc
-    finally:
-        try:
-            os.remove(temp_video.name)
-        except OSError:
-            pass
-
-    if not output_path.is_file():
-        raise RequestError(HTTPStatus.INTERNAL_SERVER_ERROR, "verify_blur did not create output file")
+                    crop = frame[ay_min:ay_max, ax_min:ax_max]
+                    try:
+                        coords = detector.detect_subtitle(crop)
+                    except Exception:
+                        coords = []
+                    # Validity-only filter. See Phase 1 comment for why the
+                    # earlier 50%-of-crop sanity check was wrong.
+                    coords = [
+                        (xmin, xmax, ymin, ymax)
+                        for (xmin, xmax, ymin, ymax) in coords
+                        if 0 <= xmin < xmax and 0 <= ymin < ymax
+                    ]
+                # Aggregate area floor: drop frames whose total bbox area
+                # is below a "this is just noise" threshold. 2% balances:
+                # - real residual subtitles easily clear it (typical
+                #   600x40 = 24000px ≈ 4.7% of 1080x477 sub_area)
+                # - PaddleOCR halo / single-glyph false positives are
+                #   well under 2% and get correctly dropped
+                # Earlier values: 5% (too strict — dropped short single-
+                # line subs around 600x40 ≈ 4.6%), 0.5% (too lax — let
+                # halo noise through).
+                crop_h = ay_max - ay_min
+                crop_w = ax_max - ax_min
+                total_bbox_area = sum(
+                    (xmax - xmin) * (ymax - ymin)
+                    for (xmin, xmax, ymin, ymax) in coords
+                )
+                if crop_h * crop_w > 0 and total_bbox_area < 0.02 * crop_h * crop_w:
+                    coords = []
+                for (xmin, xmax, ymin, ymax) in coords:
+                    # coords are in crop-local coords; convert to full-frame.
+                    # 同时把 blur 范围钳在 sub_area 内,避免 blur_pad 扩到
+                    # sub_area 之外 — 用户说"只检测标的框里的文字框",
+                    # blur 也要只作用在标的框里。
+                    fxmin = max(ax_min, ax_min + xmin - blur_pad)
+                    fxmax = min(ax_max, ax_min + xmax + blur_pad)
+                    fymin = max(ay_min, ay_min + ymin - blur_pad_y)
+                    fymax = min(ay_max, ay_min + ymax + blur_pad_y)
+                    if fxmax <= fxmin or fymax <= fymin:
+                        continue
+                    changed = True
+                    roi = frame[fymin:fymax, fxmin:fxmax]
+                    # 先 median 一次把细笔画"侵蚀"掉,再 Gaussian 多次叠加抹匀
+                    # 残余色块。比单次大 kernel Gaussian 更能消除字形痕迹。
+                    if median_kernel >= 3 and min(roi.shape[:2]) >= median_kernel:
+                        roi = cv2.medianBlur(roi, median_kernel)
+                    blurred_roi = roi
+                    for _ in range(blur_passes):
+                        blurred_roi = cv2.GaussianBlur(blurred_roi, (blur_kernel, blur_kernel), 0)
+                    # Hard ROI replacement leaves a visible rectangular patch on
+                    # some footage. Feather only the bbox edge; the center remains
+                    # fully blurred so residual text is still suppressed.
+                    h, w = roi.shape[:2]
+                    feather_px = min(12, max(0, min(h, w) // 4))
+                    if feather_px > 0:
+                        alpha = np.ones((h, w), dtype=np.float32)
+                        ramp = np.linspace(0.0, 1.0, feather_px, dtype=np.float32)
+                        alpha[:feather_px, :] *= ramp[:, np.newaxis]
+                        alpha[-feather_px:, :] *= ramp[::-1, np.newaxis]
+                        alpha[:, :feather_px] *= ramp[np.newaxis, :]
+                        alpha[:, -feather_px:] *= ramp[::-1][np.newaxis, :]
+                        frame_roi = frame[fymin:fymax, fxmin:fxmax].astype(np.float32)
+                        blended = (
+                            blurred_roi.astype(np.float32) * alpha[:, :, np.newaxis]
+                            + frame_roi * (1.0 - alpha[:, :, np.newaxis])
+                        ).astype(np.uint8)
+                        frame[fymin:fymax, fxmin:fxmax] = blended
+                    else:
+                        frame[fymin:fymax, fxmin:fxmax] = blurred_roi
+                if changed:
+                    blurred_count += 1
+            write(frame, changed)
+            if frame_no % 30 == 0:
+                _report(50.0 + 50.0 * frame_no / frame_count, "ocr_blurring")
     _report(100.0, "ocr_done")
-    return output_path
+    return output_path if blurred_count else Path(video_path)
 
 
 # ---------------------------------------------------------------------------
@@ -2170,7 +2021,6 @@ def _run_residual_cleanup(input_video_path, output_video_path, area, options, pr
     _patch_numpy_compat()
     import cv2
     import numpy as np
-    import tempfile
 
     src_cap = cv2.VideoCapture(str(input_video_path))
     if not src_cap.isOpened():
@@ -2229,28 +2079,6 @@ def _run_residual_cleanup(input_video_path, output_video_path, area, options, pr
         )
 
     output_path = Path(output_video_path)
-    if output_path.is_file():
-        try:
-            output_path.unlink()
-        except OSError:
-            pass
-    # 处理后的帧先写成 libx264（crf 12）的无声临时文件，最后再把输入的
-    # 音轨 -c:v copy 合并回来——避免 cv2 mp4v + 二次转码的额外有损代际。
-    from backend.tools.video_io import FFmpegVideoWriter
-    temp_video = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
-    temp_video.close()
-    try:
-        writer = FFmpegVideoWriter(temp_video.name, fps, (width, height), crf=12, preset="veryfast")
-    except Exception as writer_exc:
-        src_cap.release()
-        try:
-            os.remove(temp_video.name)
-        except OSError:
-            pass
-        raise RequestError(
-            HTTPStatus.INTERNAL_SERVER_ERROR,
-            f"Residual cleanup: cannot open video writer ({writer_exc})",
-        )
 
     def _report(pct_int, stage="cleaning"):
         if progress_callback is None:
@@ -2271,14 +2099,14 @@ def _run_residual_cleanup(input_video_path, output_video_path, area, options, pr
     }
     if frame_filter:
         print(f"INFO: residual_cleanup: frame filter active ({len(frame_filter)} multiline frames)")
-    try:
+    with _postprocess_output(src_cap, input_video_path, output_path, fps, (width, height)) as write:
         while True:
             ret, frame = src_cap.read()
             if not ret or frame is None:
                 break
             frame_no += 1
             if frame_filter and frame_no not in frame_filter:
-                writer.write(frame)
+                write(frame)
                 if frame_count > 0:
                     current_pct = int(100 * frame_no / frame_count)
                     if current_pct != last_pct:
@@ -2287,7 +2115,7 @@ def _run_residual_cleanup(input_video_path, output_video_path, area, options, pr
                 continue
             crop = frame[ymin:ymax, xmin:xmax]
             if crop.size == 0:
-                writer.write(frame)
+                write(frame)
             else:
                 # Fast pre-check: if the crop has no bright or colorful
                 # pixels at all, skip the expensive _residual_text_mask
@@ -2295,18 +2123,15 @@ def _run_residual_cleanup(input_video_path, output_video_path, area, options, pr
                 # the same optimization used in _inpaint_one_frame and
                 # makes residual_cleanup nearly free for clean frames.
                 if crop.size > 32 * 32:
-                    try:
-                        _hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-                        _v = _hsv[:, :, 2]
-                        _s = _hsv[:, :, 1]
-                        bright_thr = int(options.get("residual_bright_threshold", 130))
-                        _has_bright = np.any((_v >= bright_thr) & (_s <= 130))
-                        _has_colorful = np.any((_s >= 60) & (_v >= 80) & (_v <= 230))
-                        if not _has_bright and not _has_colorful:
-                            writer.write(frame)
-                            continue
-                    except Exception:
-                        pass
+                    _hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+                    _v = _hsv[:, :, 2]
+                    _s = _hsv[:, :, 1]
+                    bright_thr = int(options.get("residual_bright_threshold", 130))
+                    _has_bright = np.any((_v >= bright_thr) & (_s <= 130))
+                    _has_colorful = np.any((_s >= 60) & (_v >= 80) & (_v <= 230))
+                    if not _has_bright and not _has_colorful:
+                        write(frame)
+                        continue
                 residual = _residual_text_mask(crop, options)
                 # Vertical close: if the residual has a 1-3 px gap between
                 # the top-edge shadow band and the glyph body, fill it so
@@ -2314,9 +2139,9 @@ def _run_residual_cleanup(input_video_path, output_video_path, area, options, pr
                 # runs when residual_vertical_close_px > 0.
                 if vertical_close_kernel is not None and cv2.countNonZero(residual) > 0:
                     residual = cv2.morphologyEx(residual, cv2.MORPH_CLOSE, vertical_close_kernel)
-                if cv2.countNonZero(residual) == 0:
+                if cv2.countNonZero(residual) <= early_stop_pixels:
                     # No residual text detected — keep this frame untouched.
-                    writer.write(frame)
+                    write(frame)
                 else:
                     frames_with_residual += 1
                     inpainted = crop
@@ -2352,40 +2177,19 @@ def _run_residual_cleanup(input_video_path, output_video_path, area, options, pr
                     # surrounding pixels stay bit-identical to the upstream
                     # output.
                     frame[ymin:ymax, xmin:xmax] = inpainted
-                    writer.write(frame)
+                    write(frame, changed=True)
             if frame_count > 0:
                 current_pct = int(100 * frame_no / frame_count)
                 if current_pct != last_pct:
                     _report(current_pct, "residual_cleaning")
                     last_pct = current_pct
-    finally:
-        src_cap.release()
-        writer.release()
-    if frames_with_residual == 0:
-        # 整段视频没有残字帧——沿用上一步的输出，不再产出一代无谓的
-        # 重编码（保画质也省一次 mux）。
-        try:
-            os.remove(temp_video.name)
-        except OSError:
-            pass
-        print("INFO: residual_cleanup: 0 frames had residual; keeping upstream output unchanged")
+    if not frames_with_residual:
         return Path(input_video_path)
-    # 把输入视频的音轨合并回处理后的视频（视频流 -c:v copy，不再转码）。
-    # 失败时抛错，由调用方决定保留上游输出，绝不静默产出无声视频。
-    try:
-        _mux_audio_onto_video(temp_video.name, input_video_path, output_path, timeout=600)
-    finally:
-        try:
-            os.remove(temp_video.name)
-        except OSError:
-            pass
     print(
         f"INFO: residual_cleanup: scanned {frame_no} frames, "
         f"{frames_with_residual} had residual text, "
         f"max passes per frame = {passes_used}, output = {output_path}"
     )
-    if not output_path.is_file():
-        raise RequestError(HTTPStatus.INTERNAL_SERVER_ERROR, "Residual cleanup did not create output file")
     return output_path
 
 
@@ -2528,194 +2332,9 @@ def _pad_video_duration(video_path, target_duration, timeout=600):
             HTTPStatus.INTERNAL_SERVER_ERROR,
             "Failed to pad subtitle remover output to input duration",
         )
-    try:
-        path.unlink()
-    except OSError:
-        pass
     padded_path.replace(path)
     print(f"INFO: _pad_video_duration: padded {pad_seconds:.3f}s to reach {target_duration:.3f}s ({path})")
     return path
-
-
-def _mux_audio_onto_video(video_only_path, audio_source_path, dest_path, timeout=600, preserve_timestamps=False):
-    """把 `audio_source_path` 的音轨合并到无声视频 `video_only_path` 上。
-
-    视频流一律 `-c:v copy`（调用方应保证视频已是目标编码，避免额外一代
-    有损转码）；音轨是 AAC 时流拷贝，其他 codec 转码成 AAC 320k（mp4 容器
-    无法直接装 pcm/opus 等流，直接 copy 会静默失败或产出无声视频）。
-    源视频没有音轨时只拷贝视频流。任何 ffmpeg 失败都抛异常，由调用方决定
-    是否回退，绝不静默产出无声视频。
-
-    不用 `-shortest`：音轨按源音频全长保留，产物 duration 才能与源视频
-    一致（源音频略长于视频流时末尾保留原始音频，而不是截断）。
-    """
-    from backend.tools.ffmpeg_cli import FFmpegCLI, probe_audio_codec
-
-    ffmpeg_path = FFmpegCLI.instance().ffmpeg_path
-    audio_codec = probe_audio_codec(str(audio_source_path))
-    if audio_codec is None:
-        cmd = [
-            ffmpeg_path, "-y",
-            "-i", str(video_only_path),
-            "-c:v", "copy",
-            "-loglevel", "error",
-            str(dest_path),
-        ]
-    else:
-        audio_args = ["-c:a", "copy"] if audio_codec == "aac" else ["-c:a", "aac", "-b:a", "320k"]
-        cmd = [
-            ffmpeg_path, "-y",
-            "-i", str(video_only_path),
-            "-i", str(audio_source_path),
-            "-map", "0:v:0",
-            "-map", "1:a:0",
-            "-c:v", "copy",
-            *audio_args,
-            "-loglevel", "error",
-            str(dest_path),
-        ]
-    if preserve_timestamps:
-        starts = []
-        for path in (audio_source_path, video_only_path):
-            probe = subprocess.check_output([
-                FFmpegCLI.instance().ffprobe_path, "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=start_time", "-of", "json", str(path),
-            ], timeout=60)
-            starts.append(float(json.loads(probe)["streams"][0].get("start_time", 0)))
-        # Restore the source video's origin even if the silent input was
-        # remuxed with a nonzero origin, retaining original audio timestamps.
-        audio_args = ["-c:a", "copy"] if audio_codec in (None, "aac") else ["-c:a", "aac", "-b:a", "320k"]
-        cmd = [ffmpeg_path, "-y", "-copyts", "-itsoffset", str(starts[0]-starts[1]),
-               "-i", str(video_only_path), "-i", str(audio_source_path),
-               "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "copy",
-               *audio_args,
-               "-avoid_negative_ts", "disabled", "-movflags", "+faststart", "-loglevel", "error", str(dest_path)]
-    with open(os.devnull) as devnull:
-        subprocess.check_output(cmd, stdin=devnull, timeout=timeout)
-    if not Path(dest_path).is_file():
-        raise RequestError(
-            HTTPStatus.INTERNAL_SERVER_ERROR,
-            f"Failed to mux audio onto {video_only_path}",
-        )
-
-
-def _probe_video_codec_name(path):
-    """用 ffprobe 获取首个视频流的 codec 名；探测失败返回 None。"""
-    try:
-        result = subprocess.run(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=codec_name",
-                "-of",
-                "json",
-                str(path),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        streams = json.loads(result.stdout).get("streams") or []
-        if streams:
-            return streams[0].get("codec_name")
-    except Exception:
-        pass
-    return None
-
-
-def _ensure_h264(video_path, timeout=1800):
-    """Ensure `video_path` is H.264 inside the MP4 container. Browsers
-    (Chrome/Safari) cannot play mpeg4 / Xvid inside an MP4 container, so any
-    non-H.264 output from upstream STTN or the text-trace refiner would
-    surface as 'audio only' on the result page.
-
-    Already-H.264 input is only remuxed (`-c copy` + faststart) — NOT
-    re-encoded — so the tail chain no longer adds a whole extra lossy
-    generation at the end. Non-H.264 input is transcoded once with libx264.
-
-    Returns the (possibly-replaced) output path.
-    """
-    path = Path(video_path)
-    if not path.is_file():
-        return path
-    codec_name = _probe_video_codec_name(path)
-
-    # ffmpeg binary (with vendor FFMPEG_PATH override if available).
-    ffmpeg_path = "ffmpeg"
-    try:
-        from backend import config as _vsr_cfg
-        ffmpeg_path = getattr(_vsr_cfg, "FFMPEG_PATH", "ffmpeg") or "ffmpeg"
-    except Exception:
-        pass
-
-    if codec_name == "h264":
-        # 已是 H.264：只做 faststart remux（把 moov 挪到文件头便于浏览器
-        # 流式播放），不重新编码。remux 失败不致命——原文件本来就能播。
-        remux_path = path.with_name(path.stem + "_remux.mp4")
-        if remux_path.is_file():
-            try:
-                remux_path.unlink()
-            except OSError:
-                pass
-        cmd = [
-            ffmpeg_path, "-y", "-loglevel", "error",
-            "-i", str(path),
-            "-c", "copy",
-            "-movflags", "+faststart",
-            str(remux_path),
-        ]
-        try:
-            with open(os.devnull) as devnull:
-                subprocess.check_output(cmd, stdin=devnull, timeout=timeout)
-            if remux_path.is_file():
-                path.unlink()
-                remux_path.replace(path)
-                print(f"INFO: _ensure_h264: remuxed with faststart ({path})")
-        except Exception as remux_exc:
-            print(f"WARN: _ensure_h264: faststart remux failed ({remux_exc}); keeping original file")
-            try:
-                if remux_path.is_file():
-                    remux_path.unlink()
-            except OSError:
-                pass
-        return path
-
-    h264_path = path.with_name(path.stem + "_h264.mp4")
-    if h264_path.is_file():
-        try:
-            h264_path.unlink()
-        except OSError:
-            pass
-    cmd = [
-        ffmpeg_path, "-y", "-loglevel", "error",
-        "-i", str(path),
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "20",
-        "-c:a", "copy",
-        "-movflags", "+faststart",
-        str(h264_path),
-    ]
-    with open(os.devnull) as devnull:
-        subprocess.check_output(cmd, stdin=devnull, timeout=timeout)
-    if not h264_path.is_file():
-        raise RequestError(
-            HTTPStatus.INTERNAL_SERVER_ERROR,
-            "Failed to transcode output to H.264",
-        )
-    # Replace the original in place so callers don't need to track a new path.
-    try:
-        path.unlink()
-    except OSError:
-        pass
-    h264_path.replace(path)
-    print(f"INFO: _ensure_h264: re-encoded to H.264 ({path})")
-    return path
-
 
 
 def _probe_video_info(path):
@@ -2765,13 +2384,6 @@ def _probe_video_info(path):
         return {"duration": 0, "nb_frames": 0}
 
 
-# 历史说明：这里曾有 _patch_sttn_none_safe_and_quality()，试图 monkey-patch
-# backend.inpaint.sttn_inpaint（该模块根本不存在，ImportError 被吞，patch
-# 从未生效）。其中的高斯羽化 mask 内合成逻辑已直接实现在
-# backend/inpaint/sttn_det_inpaint.py 的 STTNDetInpaint.__call__ 中，
-# 死代码 patch 已删除。
-
-
 def _start_progress_poller(remover, phase, scale_end, progress_callback, poll_interval=0.5):
     """Background thread that reads remover.progress_total and rescaled
     forwards it via progress_callback until the remover is released or the
@@ -2787,7 +2399,7 @@ def _start_progress_poller(remover, phase, scale_end, progress_callback, poll_in
                 raw = 0.0
             scaled = max(0.0, min(scale_end, raw * scale_end / 100.0))
             current = int(scaled)
-            if current != state["last_reported"]:
+            if current > state["last_reported"]:
                 try:
                     progress_callback(phase, scaled, "inpainting")
                 except Exception:
@@ -2804,7 +2416,16 @@ def _run_subtitle_remover(video_path, area, options, refine_area=None, progress_
     _patch_numpy_compat()
     if options.get("mask_strategy") == "glyph":
         return _run_glyph_remover(video_path, area, options, progress_callback), False
-    from backend.main import SubtitleRemover, SubtitleDetect
+    from backend import config
+    old_values = _apply_config_options(config, options)
+    try:
+        return _run_rectangle_remover(video_path, area, options, refine_area, progress_callback)
+    finally:
+        _restore_config_options(config, old_values)
+
+
+def _run_rectangle_remover(video_path, area, options, refine_area, progress_callback):
+    from backend.main import SubtitleRemover
     from backend import config
     options = dict(options)
     options["ocr_preset"] = _normalize_ocr_preset_name(options.get("ocr_preset"))
@@ -2816,66 +2437,19 @@ def _run_subtitle_remover(video_path, area, options, refine_area=None, progress_
             except Exception:
                 pass
 
-    ocr_preset_name = options["ocr_preset"]
-    ocr_preset = _OCR_PRESETS.get(ocr_preset_name, _OCR_PRESETS["default"])
-    ocr_bbox_y_pad = max(0, int(options.get("ocr_bbox_y_pad") or 0))
-    need_ocr_override = (
-        not options.get("sttn_skip_detection", False)
-        and ocr_preset_name != "default"
-        and (ocr_preset.get("det_db_thresh") is not None or ocr_preset.get("det_db_box_thresh") is not None)
-    )
-
-    old_values = {}
-    last_exc = None
-    has_refine = False
-    has_residual_tail = False
-    has_verify_tail = False
-    has_tail = False
-    main_scale_end = 100.0
-    remover = None
-    poller_stop = None
     blur_output_path = None
     fallback_triggered = False
     phase_label = "sttn" if options["mode"] == "sttn" else options["mode"]
     use_multiline_auto_strategy = _uses_multiline_auto_strategy(options)
+    detect_sttn = options["mode"] == "sttn" and not options["sttn_skip_detection"]
     for attempt in range(2):
-        # blur_cover 在 _run_blur_cover 内部自建 SubtitleRemover 与检测器，
-        # 外层再建一个只会白占一个 idle ffmpeg writer 子进程（成功路径无人
-        # 释放，每请求泄漏一个），进度 poller 也会挂在不工作的实例上——
-        # 外层跳过创建，输出路径直接用 _run_blur_cover 的返回值。
         remover = None
         if options["mode"] != "blur_cover":
             remover = SubtitleRemover(str(video_path), sub_area=area)
-        detector_kwargs = {
-            "bbox_min_inside_ratio": options.get("bbox_min_inside_ratio", 1.0),
-            "ocr_sample_step": options.get("ocr_sample_step", 0),
-        }
-        if options.get("sttn_skip_detection", False):
-            print(f"INFO: _run_subtitle_remover sttn_skip_detection=True, OCR override not needed")
-        elif remover is None:
-            print(f"INFO: _run_subtitle_remover mode=blur_cover, detector built inside _run_blur_cover")
-        else:
-            if need_ocr_override:
-                print(f"INFO: _run_subtitle_remover overriding OCR detector: ocr_preset={ocr_preset_name}, det_db_thresh={ocr_preset.get('det_db_thresh')}, det_db_box_thresh={ocr_preset.get('det_db_box_thresh')}, det_limit_side_len={ocr_preset.get('det_limit_side_len')}, ocr_bbox_y_pad={ocr_bbox_y_pad}, bbox_min_inside_ratio={detector_kwargs['bbox_min_inside_ratio']}, ocr_sample_step={detector_kwargs['ocr_sample_step']}")
-                detector_kwargs.update({
-                    "det_db_thresh": ocr_preset.get("det_db_thresh"),
-                    "det_db_box_thresh": ocr_preset.get("det_db_box_thresh"),
-                    "det_limit_side_len": ocr_preset.get("det_limit_side_len"),
-                })
-            elif ocr_bbox_y_pad > 0:
-                print(f"INFO: _run_subtitle_remover ocr_bbox_y_pad={ocr_bbox_y_pad}, using built-in OCR thresholds")
-            # 始终注入检测器：bbox_min_inside_ratio / ocr_sample_step 对默认
-            # preset 同样生效，且 detector peek 依赖 remover.sub_detector 存在
-            # （历史上默认 preset + 无 y_pad 时 sub_detector 未注入，peek 直接
-            # AttributeError，空检测兜底永远不触发）。
-            remover.sub_detector = _build_padded_subtitle_detector(
-                SubtitleDetect, video_path, area, ocr_bbox_y_pad, **detector_kwargs
-            )
-        # 只在首次 attempt 捕获 old_values；CUDNN 重试时重新应用即可，
-        # 否则恢复时会把 attempt 1 改过的值当成"原始值"恢复回去。
-        new_old_values = _apply_config_options(config, options)
-        if attempt == 0:
-            old_values = new_old_values
+            if detect_sttn or options["mode"] in ("lama", "propainter"):
+                remover.sub_detector = _removal_detector(video_path, area, options)
+        if attempt:
+            _apply_config_options(config, options)
         # Detector-empty fallback: if STTN is the engine and the user did
         # NOT explicitly request skip_detection, peek at the OCR result
         # first. If sub_list is empty (PaddleOCR missed the subtitles —
@@ -2884,10 +2458,7 @@ def _run_subtitle_remover(video_path, area, options, refine_area=None, progress_
         # inpainted instead of silently writing the original frames back.
         # empty_detection_full_inpaint=False turns this into a hard error
         # so the caller knows detection came up empty.
-        if (
-            options["mode"] == "sttn"
-            and not options.get("sttn_skip_detection", False)
-        ):
+        if detect_sttn:
             try:
                 _report(phase_label, 0.0, "detector_peek")
                 peek_list = remover.sub_detector.find_subtitle_frame_no(sub_remover=remover)
@@ -2896,7 +2467,7 @@ def _run_subtitle_remover(video_path, area, options, refine_area=None, progress_
                 peek_list = None
             if peek_list is not None and len(peek_list) == 0:
                 if not options.get("empty_detection_full_inpaint", False):
-                    _restore_config_options(config, old_values)
+                    remover.video_cap.release()
                     raise RequestError(
                         HTTPStatus.UNPROCESSABLE_ENTITY,
                         "OCR 在字幕区域内没有检测到任何字幕（empty_detection_full_inpaint=false）。"
@@ -2954,33 +2525,25 @@ def _run_subtitle_remover(video_path, area, options, refine_area=None, progress_
             if options["mode"] == "lama_area":
                 _run_lama_area_remover(remover, area)
             elif options["mode"] == "blur_cover":
-                ocr_preset = _OCR_PRESETS.get(ocr_preset_name, _OCR_PRESETS["default"])
-                blur_output_path = _run_blur_cover(video_path, area, options, ocr_preset=ocr_preset)
+                blur_output_path = _run_blur_cover(video_path, area, options)
             else:
                 remover.run()
             print(f"[phase] _run_subtitle_remover: main inpaint done ({time.time() - _sr_t0:.1f}s)", flush=True)
             break
         except Exception as run_exc:
-            last_exc = run_exc
-            try:
-                if hasattr(remover, "video_writer") and remover.video_writer is not None:
-                    remover.video_writer.release()
-                if hasattr(remover, "video_cap") and remover.video_cap is not None:
-                    remover.video_cap.release()
-            except Exception:
-                pass
             if attempt == 0 and _is_cudnn_error(run_exc):
                 print(f"WARNING: CUDNN error on attempt 1: {run_exc}. Clearing GPU cache and retrying...")
                 _clear_gpu_cache()
                 continue
-            raise run_exc
-    else:
-        raise last_exc
-    if poller_stop is not None:
-        poller_stop.set()
+            raise
+        finally:
+            if poller_stop is not None:
+                poller_stop.set()
+            if remover is not None:
+                remover.video_cap.release()
     _report(phase_label, main_scale_end, "main_done")
     output_path = Path(
-        blur_output_path if options["mode"] == "blur_cover" else remover.video_out_name
+        blur_output_path if options["mode"] == "blur_cover" else remover.video_out_path
     ).resolve()
     if not output_path.is_file():
         raise RequestError(HTTPStatus.INTERNAL_SERVER_ERROR, "Subtitle remover did not create an output file")
@@ -3009,7 +2572,7 @@ def _run_subtitle_remover(video_path, area, options, refine_area=None, progress_
                 _run_lama_area_remover(refine_remover, refine_target)
             finally:
                 refine_poller_stop.set()
-            new_output = Path(refine_remover.video_out_name).resolve()
+            new_output = Path(refine_remover.video_out_path).resolve()
         else:
             new_output = _run_text_trace_refine(
                 output_path, video_path, refine_target, options,
@@ -3035,65 +2598,35 @@ def _run_subtitle_remover(video_path, area, options, refine_area=None, progress_
     # Auto residual cleanup runs before OCR blur: try a local text-mask
     # inpaint first so we only blur frames where OCR still sees residual text.
     if has_residual_tail and output_path.is_file():
-        try:
-            residual_tmp = output_path.with_name(output_path.stem + "_residual.mp4")
-            residual_start = 90.0
-            residual_end = 97.0 if has_verify_tail else 99.0
-            _report("residual", residual_start, "residual_starting")
-            residual_output = _run_residual_cleanup(
-                output_path, residual_tmp, area, options,
-                progress_callback=progress_callback,
-                start_percent=residual_start, end_percent=residual_end,
-            )
-            # Replace the upstream output with the residual-cleaned one.
-            # residual_cleanup 零改动时会原样返回上游路径——同一路径不能
-            # unlink 后再 replace（会把文件删掉）。
-            if residual_output != output_path:
-                try:
-                    output_path.unlink()
-                except OSError:
-                    pass
-                residual_output.replace(output_path)
-            _report("residual", residual_end, "residual_done")
-        except Exception as residual_exc:
-            # Residual cleanup is best-effort: if it fails (e.g. cv2 import
-            # blip, decoder error on the upstream mp4), log and keep the
-            # upstream output rather than failing the whole job.
-            print(
-                f"WARN: residual_cleanup failed ({type(residual_exc).__name__}: "
-                f"{residual_exc}); returning upstream output unchanged"
-            )
-            try:
-                if residual_tmp.is_file():
-                    residual_tmp.unlink()
-            except OSError:
-                pass
+        residual_tmp = output_path.with_name(output_path.stem + "_residual.mp4")
+        residual_start = 90.0
+        residual_end = 97.0 if has_verify_tail else 99.0
+        _report("residual", residual_start, "residual_starting")
+        residual_output = _run_residual_cleanup(
+            output_path, residual_tmp, area, options,
+            progress_callback=progress_callback,
+            start_percent=residual_start, end_percent=residual_end,
+        )
+        # Replace the upstream output with the residual-cleaned one.
+        # residual_cleanup 零改动时会原样返回上游路径——同一路径不能
+        # unlink 后再 replace（会把文件删掉）。
+        if residual_output != output_path:
+            residual_output.replace(output_path)
+        _report("residual", residual_end, "residual_done")
 
     # Post-verify blur: final opt-in tail pass that re-runs PaddleOCR
     # text_detector on the inpainted output and blurs any remaining bboxes.
     # This is intentionally after residual cleanup to minimize visible blur.
     if has_verify_tail and output_path.is_file():
-        try:
-            verify_start = 97.0 if has_residual_tail else 90.0
-            verified_output = _run_post_verify_blur(
-                output_path, area, options,
-                progress_callback=progress_callback,
-                start_percent=verify_start, end_percent=99.0,
-            )
-            if verified_output != output_path:
-                output_path = verified_output
-                _report("refine", 99.0, "verify_done")
-        except Exception as verify_exc:
-            # Best-effort: log and keep the upstream output rather than
-            # failing the whole job. Print the traceback so silent
-            # bugs (NameError, etc.) surface immediately — not buried
-            # in a one-line WARN that's easy to miss.
-            import traceback
-            print(
-                f"WARN: post_verify_blur failed ({type(verify_exc).__name__}: "
-                f"{verify_exc}); returning upstream output unchanged"
-            )
-            traceback.print_exc()
+        verify_start = 97.0 if has_residual_tail else 90.0
+        verified_output = _run_post_verify_blur(
+            output_path, area, options,
+            progress_callback=progress_callback,
+            start_percent=verify_start, end_percent=99.0,
+        )
+        if verified_output != output_path:
+            output_path = verified_output
+            _report("refine", 99.0, "verify_done")
 
     # 输出完整性校验：防止 GPU 异常导致末尾 chunk 丢失却返回 200
     input_info = _probe_video_info(video_path)
@@ -3134,16 +2667,6 @@ def _run_subtitle_remover(video_path, area, options, refine_area=None, progress_
                 f"输出仅 {output_info['nb_frames']} 帧/{output_dur:.1f}s。"
                 f"通常是 GPU 处理末尾 chunk 时异常导致。"
             )
-    _restore_config_options(config, old_values)
-    # Final pass: ensure the returned file is H.264 so browsers can play
-    # the result page. STTN's `merge_audio_to_video` defaults to
-    # `-vcodec copy`, which preserves cv2's mp4v fourcc and produces
-    # mpeg4 (Xvid) video — Chrome/Safari can't decode that and silently
-    # fall back to audio-only.
-    try:
-        output_path = _ensure_h264(output_path)
-    except Exception as h264_exc:
-        print(f"WARN: _ensure_h264 failed: {h264_exc}; returning original output")
     print(f"[phase] _run_subtitle_remover: done (total={time.time() - _sr_t0:.1f}s)", flush=True)
     return output_path, fallback_triggered
 
@@ -3173,10 +2696,8 @@ def _run_glyph_remover(video_path, area, options, progress_callback=None):
         if progress_callback:
             progress_callback(phase, percent, stage)
 
-    def mux(silent, source, target):
-        _mux_audio_onto_video(silent, source, target, preserve_timestamps=True)
-
-    output = run_glyph_removal(video_path, area, options, detector, progress, mux, retry_detector=retry_detector)
+    from backend.tools.ffmpeg_cli import mux_audio_onto_video
+    output = run_glyph_removal(video_path, area, options, detector, progress, mux_audio_onto_video, retry_detector=retry_detector)
     audit = json.loads(output.with_suffix(".json").read_text())
     info = _probe_video_info(output)
     if info.get("nb_frames") != audit["frames"]:
@@ -3622,7 +3143,7 @@ def _detection_roi(frame, width, height, area, options):
 def _run_subtitle_area_detection(video_path, area, options):
     _patch_numpy_compat()
     import cv2
-    from backend.main import SubtitleDetect
+    from backend.tools.subtitle_detect import SubtitleDetect
     from backend.tools.subtitle_detect import _hpi_plugin_available
 
     ocr_preset_name = str(options.get("ocr_preset") or "default").strip().lower()
@@ -3945,7 +3466,6 @@ def _removal_result(output_path, fallback_triggered, job_id, request_id, area,
     _set_job_progress(job_id, "done", 100.0, "completed")
 
     download_url = make_download_url(job_id, output_path.name)
-    print(f"INFO: job={job_id} download_url={download_url}")
     processing = {}
     if options["mask_strategy"] == "glyph":
         audit = json.loads(output_path.with_suffix(".json").read_text())
@@ -4066,7 +3586,8 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
             return
         # Once queued, even a client disconnect while receiving this response must
         # leave the durable state and input untouched.
-        self._send_json(HTTPStatus.ACCEPTED if created else HTTPStatus.OK, state)
+        self._send_json(HTTPStatus.ACCEPTED if created else HTTPStatus.OK,
+                        {**state, "api_schema_version": API_SCHEMA_VERSION})
 
     def do_GET(self):
         self._request_id = self.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
@@ -4175,7 +3696,7 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
             if state is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "job_not_found"})
             else:
-                self._send_json(HTTPStatus.OK, state)
+                self._send_json(HTTPStatus.OK, {**state, "api_schema_version": API_SCHEMA_VERSION})
             return
         if parsed.path.startswith("/api/progress/"):
             _prune_active_jobs()

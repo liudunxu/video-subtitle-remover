@@ -10,6 +10,7 @@
 - 自定义 job ID 必须匹配 `[A-Za-z0-9_-]{1,64}`。同步请求可省略，异步请求必须通过 `X-Job-Id` 提供。
 - `sub_area` 为 `[ymin, ymax, xmin, xmax]`，使用原始视频像素坐标，原点在左上角。合法范围为 `0 ≤ ymin < ymax ≤ height`、`0 ≤ xmin < xmax ≤ width`。
 - `multipart/form-data` 使用文件字段 `video` 和文本字段 `payload`；`payload` 内容是 JSON。大文件不要用 base64 JSON。
+- POST 需要正确的 `Content-Length`。JSON 请求体使用 UTF-8，最大 1 MiB。长度为负、正文不完整或编码错误返回 400。
 - JSON 请求可通过 `video_url` 提供 HTTP(S) URL、`file://` URL 或服务端本地路径。远端服务无法读取调用方电脑上的本地路径。
 
 ### 端点
@@ -37,16 +38,19 @@
 ### 提交
 
 ```bash
-curl --fail-with-body -sS http://127.0.0.1:6006/api/jobs/remove-subtitle \
+BASE=http://127.0.0.1:6006
+STORE=$(curl -fsS "$BASE/api/capabilities" | jq -er '.job_store_id')
+curl --fail-with-body -sS "$BASE/api/jobs/remove-subtitle" \
+  -H "X-Job-Store-Id: $STORE" \
   -H 'X-Job-Id: episode-0001' \
-  -F 'payload={"sub_area":[900,1000,100,1800],"options":{"mode":"propainter","mask_strategy":"glyph"}}' \
+  -F 'payload={"sub_area":[900,1000,100,1800],"options":{"mode":"sttn","mask_strategy":"glyph"}}' \
   -F 'video=@input.mp4;type=video/mp4'
 ```
 
 异步接口只接受 multipart 上传。服务完整接收视频、校验参数，并持久化输入和状态后返回 HTTP 202。新任务在排队期间即可查询，不需要保持提交连接。
 
 ```bash
-curl --fail-with-body -sS http://127.0.0.1:6006/api/jobs/episode-0001
+curl --fail-with-body -sS -H "X-Job-Store-Id: $STORE" "$BASE/api/jobs/episode-0001"
 ```
 
 状态包括：
@@ -56,9 +60,18 @@ curl --fail-with-body -sS http://127.0.0.1:6006/api/jobs/episode-0001
 | `receiving` | 已预留 ID，正在接收或校验上传 |
 | `queued` | 已持久化，等待执行 |
 | `running` | 正在处理 |
-| `succeeded` | 已成功，结果在 `result.download_url` |
+| `succeeded` | 已成功，顶层 `download_url` 为相对路径，例如 `/download/episode-0001/source_no_sub.mp4` |
 | `failed` | 已确定失败，包含错误信息 |
 | `unknown` | 状态或执行结果不确定，需要人工核查，不能自动当作未执行 |
+
+异步状态只暴露下载路径和 `fallback_triggered` 等公共字段。下载时使用原任务的服务地址和 store ID。同步接口直接返回绝对下载 URL，Glyph 的 `processing.audit_url` 也在同步响应中提供。
+
+```bash
+curl -fsS -H "X-Job-Store-Id: $STORE" "$BASE/api/jobs/episode-0001" -o status.json
+# 仅在 succeeded 后执行
+URL=$(jq -er 'select(.status == "succeeded") | .download_url' status.json) &&
+  curl -fsS -H "X-Job-Store-Id: $STORE" "$BASE$URL" -o episode-0001.mp4
+```
 
 ### 幂等与工作目录标识
 
@@ -164,11 +177,13 @@ curl --fail --location "$(jq -er '.download_url' result.json)" -o output.mp4
 | `glyph_ocr_max_side` | `640`，640–1280 | Glyph OCR 最长边；亮背景短字可试 960，模型输入不变 |
 | `ocr_bbox_y_pad` | `0` | 已弃用的兼容字段；使用 `subtitle_area_deviation_pixel_y` |
 
-显式 `sub_area` 默认原样使用但会裁到帧内。对检测驱动 STTN，选区是 OCR 接受窗口，不是直接重绘的矩形；对 `sttn_skip_detection=true` 和空检测整区兜底，选区矩形就是掩膜，贴字过紧时应显式增加 margin。
+显式 `sub_area` 默认只裁到帧内。检测驱动 STTN 用选区过滤 OCR 框，再对框外扩。跳过检测或空检测整区兜底时，STTN_AUTO 直接以选区为掩膜，不应用 OCR 框外扩。字幕贴边时请显式增加 `sub_area_margin`。
 
-自动区域检测与独立检测接口默认值不同：擦除前检测默认 `sample_count=48`、强制 `multi_group_union=true`、`crop_to_band=false`，且 `padding_x` 至少 96；调用方显式值优先。Glyph 自动区域保持上下范围并扩展到全帧宽，显式区域不自动放宽。
+自动区域检测与独立检测接口默认值不同：擦除前检测默认请求 `sample_count=48` 和 `crop_to_band=false`，强制 `multi_group_union=true`、`padding_x` 至少 96。非 HPI 快速路径可将未显式指定的采样数限制为 24，并默认裁带检测。Glyph 自动区域保持上下范围并扩展到全帧宽，显式区域不自动放宽。
 
-PaddleOCR 2.x/3.x 的参数名会自动映射。构造器不接受阈值时回退模型默认值，并在预测后按 `dt_scores` 过滤。
+擦除阶段的 `options.ocr_preset` 与找区域阶段的 `detect_options.ocr_preset` 分开设置。传统矩形路径的 `default` 沿用模型阈值。选择 `fast` 或 `turbo` 且已有单个选区、`bbox_min_inside_ratio>0` 时，OCR 只看选区上下各留 32 像素的全宽带，框映射回原图后仍按原窗口过滤。上下文不会扩大选区。裁剪可能影响小字和贴边文字，漏检时可切回 `default` 或尝试 `fuzzy`。
+
+传统 OCR 自适应采样步长为 2 帧，达到 30 fps 时为 3 帧，达到 60 fps 时为 4 帧。只将采样帧转换成图像，探测和擦除复用同一次检测结果。采样间隔过大会漏掉短字幕。PaddleOCR 构造参数根据版本映射，无法设置框阈值时按预测结果的 `dt_scores` 过滤。
 
 ### 矩形掩膜与模型
 
@@ -176,16 +191,18 @@ PaddleOCR 2.x/3.x 的参数名会自动映射。构造器不接受阈值时回�
 |---|---|---|
 | `subtitle_area_deviation_pixel` | `12`，0–180 | 矩形掩膜 X 外扩；不是区域检测 padding |
 | `subtitle_area_deviation_pixel_y` | `16`，0–300 | 矩形掩膜 Y 外扩 |
-| `sttn_skip_detection` | `false` | 跳过 OCR，整区 STTN_AUTO 重绘 |
+| `sttn_skip_detection` | `false` | 仅 `mode=sttn` 时跳过 OCR，整区 STTN_AUTO 重绘 |
 | `sttn_neighbor_stride` | `5`，1–30 | STTN 邻帧步长；ProPainter 不使用 |
-| `sttn_reference_length` | `20`，1–60 | 参考帧间隔/数量配置；Glyph 两模型共用 |
-| `sttn_max_load_num` | `120`，2–240 | 传统 STTN 单次最大装载帧数；Glyph 不支持显式覆盖 |
+| `sttn_reference_length` | `20`，1–60 | 参考帧采样间隔，值越大参考帧越稀疏。Glyph 两模型共用 |
+| `sttn_max_load_num` | `120`，2–240 | 传统 STTN 的批次上限至少为步长与参考间隔的乘积。Glyph 不支持显式覆盖 |
 | `sttn_input_width` / `sttn_input_height` | `0` | `0` 使用环境变量或 432×240；宽高须分别为 432/240 的倍数，最大 864×480，非法组合回退 432×240 |
 | `sttn_band_margin` | `80`，0–400 | STTN 掩膜裁剪带上下文；`0` 使用环境变量 |
 | `propainter_max_load_num` | `70`，2–180 | 传统 ProPainter 单次装载帧数；Glyph 固定 80/20 窗口 |
-| `lama_super_fast` | `false` | LaMa 快速模式 |
+| `lama_super_fast` | `false` | 仅整区 LaMa 路径（`lama_area` 或 `lama_rect` 修边）改用 OpenCV Telea，不加载 LaMa 权重 |
 
-STTN_DET 按掩膜带高度加两倍 margin 裁剪，只在羽化掩膜内混合模型结果，其余像素保留原图。增大输入尺寸或 margin 不保证更清晰。
+STTN_DET 按掩膜带高度加上下 margin 裁剪，至少覆盖模型输入高度并裁到帧内。区间包含首尾检测帧，长段按上限均分为连续批次。缩小掩膜时保留非零覆盖，合成时核心完全替换，外侧按 sigma=2 羽化。增大输入尺寸会增加显存和计算量，建议先检查 OCR 框再调尺寸。
+
+矩形路径的 `lama` 按字幕带每次最多推理 4 帧，仅写回掩膜内的像素。`propainter` 在小尺寸或边缘不足时补齐模型输入至至少 128×128 且宽高为 8 的倍数，输出裁回原尺寸。Glyph 保持固定的 432×240 模型输入。
 
 Glyph 固定 432×240、80 帧窗口和 20 帧重叠；显式传旧矩形外扩、装载帧数、大模型输入、整区兜底或额外后处理会返回 400，避免看似生效实际被忽略。
 
@@ -197,13 +214,13 @@ Glyph 固定 432×240、80 帧窗口和 20 帧重叠；显式传旧矩形外扩�
 | `auto_residual_cleanup` | `false` | 残字扫描和 OpenCV inpaint；`residual_*` 参数控制阈值、轮次和形态学 |
 | `post_verify_blur` | `false` | 输出 OCR 复检后模糊仍有文字的框；`post_verify_blur_*` 控制采样和模糊 |
 | `blur_kernel` / `blur_passes` | `51` / `2` | `blur_cover` 的高斯核和叠加次数 |
-| `blur_pad` / `blur_feather` | `24` / `20` | 模糊框扩边和羽化像素 |
-| `blur_temporal_window` | `3` | 模糊区域时序平滑窗口；`0` 关闭 |
+| `blur_pad` / `blur_feather` | `24` / `20` | 模糊框扩边和羽化像素，分别传 `0` 可关闭 |
+| `blur_temporal_window` | `3` | 向前、后各取指定数量的有检测结果的帧合并框，`0` 按当前帧各框独立处理 |
 | `blur_cover_allow_passthrough` | `false` | 模糊模式空检测时是否原样返回；默认返回 422 |
 
 `multiline` preset 在传统 STTN 路径检测到三行及以上时，可自动启用修边和残字清理；调用方显式 `false` 优先。Glyph 中它只调整 OCR 阈值，不启用这些后处理。
 
-修边种子基于 STTN 输出而非原始帧。零改动后处理直接沿用上游文件；各实际执行的后处理只编码一次，回灌音频时复制视频流。
+修边从 STTN 输出中提取残字，按帧号顺序写回。文字修边、残字清理和复检模糊在首次实际改动时才启动编码，按需重新读取此前未改动的帧。整段无改动时直接沿用上游文件。发生改动的每个阶段编码一次，音频回灌复制视频流。编码或封装出错会使任务失败。
 
 ## 区域检测
 
@@ -241,9 +258,9 @@ curl --fail-with-body -sS http://127.0.0.1:6006/api/detect-subtitle-area \
 
 ## 输出与错误
 
-输出保持源分辨率和时长。AAC 音频流拷贝，其他音频转 AAC 320k；不会因 `-shortest` 截断。H.264 已是目标编码时仅 remux 并添加 faststart。缺尾帧时冻结末帧补齐。FFmpeg 失败会使任务失败，不静默返回无音轨结果。
+实际修复的视频按源分辨率和帧率编码为 H.264 CFR。封装时用 `ffprobe` 读取源流起点，复制视频流并加入 faststart，保留第一条音轨全长和相对起点。AAC 直接复制，其他音频转为 AAC 320k，不使用 `-shortest`。转码可能引入 AAC 编码延迟。无音轨时保持无声。VFR 输入应核对时间轴。传统路径对部分容器时长与解码时长不一致的短尾差可冻结末帧补齐，明显不完整的输出会失败。
 
-Glyph 没有可编辑字形时直接复制源视频和音轨，`processing.skipped_reason=no_editable_glyphs`；这可能是无字幕，也可能是漏检。
+`blur_cover_allow_passthrough=true` 的空检测回退和 Glyph 无有效字形时均复制源文件，保留原封装和编码。后一种情况在同步响应中标记 `processing.skipped_reason=no_editable_glyphs`；这可能是无字幕，也可能是漏检。
 
 | HTTP | 常见原因 |
 |---|---|

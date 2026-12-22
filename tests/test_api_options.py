@@ -8,6 +8,17 @@ import api
 
 
 class RemovalOptionsTest(unittest.TestCase):
+    def test_invalid_request_body_is_rejected_before_processing(self):
+        from io import BytesIO
+
+        for length, body in [("-1", b"{}"), ("3", b"{}"), ("1", b"\xff")]:
+            handler = Mock(headers={"Content-Length": length}, rfile=BytesIO(body))
+            with self.assertRaises(api.RequestError) as caught:
+                api._read_payload(handler)
+            self.assertEqual(caught.exception.status, HTTPStatus.BAD_REQUEST)
+            if length == "-1":
+                self.assertEqual(handler.rfile.tell(), 0)
+
     def test_default_request_uses_quality_parameters(self):
         options = api._normalize_options({})
         expected = {
@@ -141,6 +152,116 @@ class RemovalAreaRoutingTest(unittest.TestCase):
                     self.assertEqual(detect.call_count, int(supplied is None and auto))
                     self.assertEqual(handler._send_json.call_args.args,
                                      (HTTPStatus.UNPROCESSABLE_ENTITY, {'error': 'model boundary'}))
+
+
+class RemovalExecutionTest(unittest.TestCase):
+    def test_sttn_skip_does_not_disable_lama_or_propainter_ocr_options(self):
+        for mode in ("lama", "propainter"):
+            options = api._normalize_options({"mode": mode, "sttn_skip_detection": True, "ocr_preset": "fast"})
+            with patch("backend.main.SubtitleRemover") as cls:
+                remover = cls.return_value
+                remover.run.side_effect = RuntimeError("model boundary")
+                with self.assertRaisesRegex(RuntimeError, "model boundary"):
+                    api._run_subtitle_remover(Path("unused"), None, options)
+                self.assertIs(remover.sub_detector.crop_to_band, True)
+
+    def test_speed_presets_crop_and_restore_y_before_filtering(self):
+        import numpy as np
+
+        frame = np.zeros((480, 800, 3), np.uint8)
+        area = (300, 380, 50, 700)
+        for preset, offset in [('default', 0), ('fuzzy', 0), ('fast', 268), ('turbo', 268)]:
+            options = api._normalize_options({'ocr_preset': preset, 'ocr_sample_step': 1, 'ocr_bbox_y_pad': 2})
+            detector = api._removal_detector('unused', area, options)
+            detector.text_detector = Mock()
+            boxes = np.array([[[x, 320], [x+50, 320], [x+50, 350], [x, 350]] for x in [10, 100]])
+            boxes[:, :, 1] -= offset
+            detector.text_detector.predict.return_value = [{'dt_polys': boxes}]
+            self.assertEqual(detector.detect_subtitle(frame), [(100, 150, 318, 352)])
+            self.assertEqual(detector.text_detector.predict.call_args.args[0].shape[0], 144 if offset else 480)
+
+    def test_request_overrides_are_restored_on_model_failure(self):
+        from backend import config
+        cfg = config.config
+        previous = (cfg.inpaintMode.value, cfg.sttnNeighborStride.value, getattr(config, 'STTN_BAND_MARGIN', None))
+        options = api._normalize_options({'mode': 'lama', 'sttn_neighbor_stride': 9, 'sttn_band_margin': 123})
+        with patch.object(api, '_run_rectangle_remover', side_effect=RuntimeError('failed')):
+            with self.assertRaisesRegex(RuntimeError, 'failed'):
+                api._run_subtitle_remover(Path('unused'), None, options)
+        self.assertEqual((cfg.inpaintMode.value, cfg.sttnNeighborStride.value, config.STTN_BAND_MARGIN), previous)
+
+    def test_blur_keeps_box_order_and_zero_options(self):
+        from contextlib import nullcontext
+        import numpy as np
+        import cv2
+
+        frame = np.random.default_rng(0).integers(0, 256, (42, 100, 3), dtype=np.uint8)
+        expected = frame.copy()
+        expected[8:25, 52:87] = cv2.GaussianBlur(frame[8:25, 52:87], (5, 5), 0)
+        options = api._normalize_options({'mode': 'blur_cover', 'blur_kernel': 5, 'blur_passes': 1,
+                                         'blur_temporal_window': 0, 'blur_pad': 0, 'blur_feather': 0})
+        with patch('backend.main.SubtitleRemover') as cls, patch.object(api, '_removal_detector') as detect:
+            obj = cls.return_value
+            obj.video_output.return_value = nullcontext()
+            obj.video_out_path = "result.mp4"
+            obj.video_cap.read.side_effect = [(True, frame), (False, None)]
+            obj.frame_count = 1
+            detect.return_value.find_subtitle_frame_no.return_value = {1: [(52, 87, 8, 25)], 2: [(5, 20, 8, 25)]}
+            api._run_blur_cover('unused', None, options)
+            np.testing.assert_array_equal(obj.video_writer.write.call_args.args[0], expected)
+
+    def test_lama_alpha_and_fast_mode(self):
+        from contextlib import nullcontext
+        from backend import config
+        import numpy as np
+
+        for fast in (True, False):
+            obj = Mock(frame_width=200, frame_height=140, mask_size=(140, 200), frame_count=1)
+            obj.video_output.return_value = nullcontext()
+            image = np.full((140, 200, 3), 10, np.uint8)
+            obj.video_cap.read.side_effect = [(True, image), (False, None)]
+            obj.lama_inpaint.inpaint.return_value = np.full_like(image, 123)
+            with (
+                patch.object(config, "LAMA_SUPER_FAST", fast, create=True),
+                patch("cv2.inpaint", return_value=np.full_like(image, 80)) as telea,
+            ):
+                api._run_lama_area_remover(obj, (50, 90, 70, 130))
+            self.assertEqual(telea.call_count, int(fast))
+            self.assertEqual(obj.lama_inpaint.inpaint.call_count, int(not fast))
+            output = obj.video_writer.write.call_args.args[0]
+            self.assertEqual(int(output[70, 100, 0]), 80 if fast else 123)
+            np.testing.assert_array_equal(output[0, 0], image[0, 0])
+
+    def test_postprocess_skips_no_op_and_replays_prefix_only_once(self):
+        source, output = Path('source.mp4'), Path('result.mp4')
+        with patch('backend.tools.video_io.FFmpegVideoWriter') as writer, \
+                patch('backend.tools.ffmpeg_cli.mux_audio_onto_video') as mux, patch('cv2.VideoCapture') as capture:
+            with api._postprocess_output(Mock(), source, output, 25, (4, 4)) as write:
+                write(1)
+            writer.assert_not_called()
+            mux.assert_not_called()
+            capture.return_value.read.return_value = (True, 1)
+            with api._postprocess_output(Mock(), source, output, 25, (4, 4)) as write:
+                write(1)
+                write(2, changed=True)
+                write(3)
+            self.assertEqual([c.args[0] for c in writer.return_value.write.call_args_list], [1, 2, 3])
+            capture.return_value.release.assert_called_once()
+            writer.return_value.release.assert_called_once()
+            mux.assert_called_once()
+            self.assertFalse(mux.call_args.args[0].exists())
+
+    def test_postprocess_fails_and_cleans_up_on_encoder_failure(self):
+        with patch('backend.tools.video_io.FFmpegVideoWriter') as writer, \
+                patch('backend.tools.ffmpeg_cli.mux_audio_onto_video') as mux:
+            writer.return_value.release.side_effect = RuntimeError("encoder failed")
+            cap = Mock()
+            with self.assertRaisesRegex(RuntimeError, "encoder failed"):
+                with api._postprocess_output(cap, 'input', 'output', 25, (4, 4)) as write:
+                    write(1, changed=True)
+            cap.release.assert_called_once()
+            mux.assert_not_called()
+            self.assertFalse(Path(writer.call_args.args[0]).parent.exists())
 
 
 if __name__ == "__main__":

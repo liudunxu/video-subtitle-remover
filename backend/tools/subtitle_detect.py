@@ -73,8 +73,8 @@ class SubtitleDetect:
     # 采样间隔，根据视频帧率在 _init_sample_step 中自适应设置
     SAMPLE_STEP = 3
 
-    def __init__(self, video_path, sub_areas=[], sub_area=None,
-                 bbox_min_inside_ratio=1.0, ocr_sample_step=0, **kwargs):
+    def __init__(self, video_path, sub_areas=None, sub_area=None,
+                 bbox_min_inside_ratio=1.0, ocr_sample_step=0, crop_to_band=False, **kwargs):
         self.video_path = video_path
         self.sub_areas = sub_areas
         if sub_area is not None:
@@ -85,6 +85,7 @@ class SubtitleDetect:
         self.bbox_min_inside_ratio = max(0.0, min(1.0, float(bbox_min_inside_ratio)))
         # OCR 采样间隔覆盖：0 = 按帧率自适应（旧行为），>=1 时强制（1 = 逐帧）
         self.ocr_sample_step = max(0, int(ocr_sample_step or 0))
+        self.crop_to_band = crop_to_band
         self._kwargs = kwargs
         # 构造 TextDetection 被拒收阈值时退化为 predict 层按 box_thresh 过滤低分框
         self._score_filter_min = None
@@ -135,6 +136,8 @@ class SubtitleDetect:
         threshold_kwargs, skipped = _map_detector_threshold_kwargs(TextDetection, self._kwargs)
         if skipped:
             print(f"WARNING: SubtitleDetect thresholds not supported by this paddleocr version, ignored: {skipped}")
+            if "det_db_box_thresh" in skipped:
+                self._score_filter_min = self._kwargs["det_db_box_thresh"]
         base_kwargs = dict(
             model_name=model_config.DET_MODEL_NAME,
             model_dir=model_config.DET_MODEL_DIR,
@@ -191,31 +194,22 @@ class SubtitleDetect:
 
     def detect_subtitle(self, img):
         temp_list = []
-        results = self.text_detector.predict(img)
-        sub_areas = self.sub_areas
-        has_areas = sub_areas is not None and len(sub_areas) > 0
-        min_inside_ratio = self.bbox_min_inside_ratio
-        for res in results:
+        areas = self.sub_areas or []
+        offset = 0
+        if self.crop_to_band and len(areas) == 1 and self.bbox_min_inside_ratio > 0:
+            # Keep context above and below the selection, including for tight boxes.
+            top, bottom, _, _ = areas[0]
+            offset = max(0, top - 32)
+            img = img[offset:bottom + 32]
+        for res in self.text_detector.predict(img):
             dt_polys = res['dt_polys']
             dt_polys = self._filter_scores(res, dt_polys)
             if dt_polys is None or len(dt_polys) == 0:
                 continue
-            coordinate_list = get_coordinates(dt_polys.tolist())
-            if not coordinate_list:
-                continue
-            if not has_areas:
-                temp_list.extend(coordinate_list)
-            elif len(sub_areas) == 1:
-                # 单区域快速路径（最常见场景）
-                for coord in coordinate_list:
-                    if self._box_inside_ratio(coord, sub_areas[0]) >= min_inside_ratio:
-                        temp_list.append(coord)
-            else:
-                for coord in coordinate_list:
-                    for area in sub_areas:
-                        if self._box_inside_ratio(coord, area) >= min_inside_ratio:
-                            temp_list.append(coord)
-                            break
+            for x0, x1, y0, y1 in get_coordinates(dt_polys.tolist()):
+                coord = (x0, x1, y0 + offset, y1 + offset)
+                if not areas or any(self._box_inside_ratio(coord, a) >= self.bbox_min_inside_ratio for a in areas):
+                    temp_list.append(coord)
         return temp_list
 
     def find_subtitle_frame_no(self, sub_remover=None):
@@ -229,25 +223,27 @@ class SubtitleDetect:
         sampled_results = {}  # frame_no -> temp_list
         if sub_remover:
             sub_remover.append_output('[处理中] 开始查找字幕...')
-        while video_cap.isOpened():
-            ret, frame = video_cap.read()
-            # 如果读取视频帧失败（视频读到最后一帧）
-            if not ret:
-                break
-            # 读取视频帧成功
-            current_frame_no += 1
-            if not is_frame_number_in_ab_sections(current_frame_no - 1, sub_remover.ab_sections):
+        sections = sub_remover.ab_sections if sub_remover else None
+        try:
+            while video_cap.grab():
+                index = current_frame_no
+                current_frame_no += 1
                 tbar.update(1)
-                continue
-            # 仅对采样帧执行 OCR 推理
-            if (current_frame_no - 1) % self.SAMPLE_STEP == 0 or self.SAMPLE_STEP <= 1:
-                temp_list = self.detect_subtitle(frame)
-                if len(temp_list) > 0:
-                    sampled_results[current_frame_no] = temp_list
-            tbar.update(1)
-            if sub_remover:
-                sub_remover.progress_total = (100 * float(current_frame_no) / float(frame_count)) // 2
-        video_cap.release()
+                if not is_frame_number_in_ab_sections(index, sections):
+                    continue
+                if index % self.SAMPLE_STEP == 0:
+                    ok, frame = video_cap.retrieve()
+                    if not ok or frame is None:
+                        raise RuntimeError(f'Could not retrieve OCR frame {current_frame_no}')
+                    boxes = self.detect_subtitle(frame)
+                    if boxes:
+                        sampled_results[current_frame_no] = boxes
+                if sub_remover and frame_count:
+                    sub_remover.progress_total = (100 * current_frame_no / frame_count) // 2
+        finally:
+            video_cap.release()
+            tbar.close()
+        self.decoded_frame_count = current_frame_no
         # 阶段2：插值填充 — 两个采样帧之间都有字幕时，中间帧也标记为有字幕
         subtitle_frame_no_box_dict = {}
         detected_nos = sorted(sampled_results.keys())
@@ -264,12 +260,8 @@ class SubtitleDetect:
         subtitle_frame_no_box_dict = self.unify_regions(subtitle_frame_no_box_dict)
         if sub_remover:
             sub_remover.append_output('[结束] 查找字幕完成...')
-        new_subtitle_frame_no_box_dict = dict()
-        for key in subtitle_frame_no_box_dict.keys():
-            if len(subtitle_frame_no_box_dict[key]) > 0:
-                new_subtitle_frame_no_box_dict[key] = subtitle_frame_no_box_dict[key]
-        self._frame_no_box_cache = new_subtitle_frame_no_box_dict
-        return new_subtitle_frame_no_box_dict
+        self._frame_no_box_cache = subtitle_frame_no_box_dict
+        return subtitle_frame_no_box_dict
 
     @staticmethod
     def split_range_by_scene(intervals, points):
@@ -320,81 +312,23 @@ class SubtitleDetect:
 
     def unify_regions(self, raw_regions):
         """将连续相似的区域统一，保持列表结构。"""
-        if len(raw_regions) > 0:
-            keys = sorted(raw_regions.keys())  # 对键进行排序以确保它们是连续的
-            unified_regions = {}
-
-            # 初始化
-            last_key = keys[0]
-            unify_value_map = {last_key: raw_regions[last_key]}
-
-            for key in keys[1:]:
-                current_regions = raw_regions[key]
-
-                # 新增一个列表来存放匹配过的标准区间
-                new_unify_values = []
-
-                for idx, region in enumerate(current_regions):
-                    last_standard_region = unify_value_map[last_key][idx] if idx < len(unify_value_map[last_key]) else None
-
-                    # 如果当前的区间与前一个键的对应区间相似，我们统一它们
-                    if last_standard_region and self.are_similar(region, last_standard_region):
-                        new_unify_values.append(last_standard_region)
-                    else:
-                        new_unify_values.append(region)
-
-                # 更新unify_value_map为最新的区间值
-                unify_value_map[key] = new_unify_values
-                last_key = key
-
-            # 将最终统一后的结果传递给unified_regions
-            for key in keys:
-                unified_regions[key] = unify_value_map[key]
-            return unified_regions
-        else:
-            return raw_regions
-
-    @staticmethod
-    def find_continuous_ranges(subtitle_frame_no_box_dict):
-        """
-        获取字幕出现的起始帧号与结束帧号
-        """
-        numbers = sorted(list(subtitle_frame_no_box_dict.keys()))
-        ranges = []
-        start = numbers[0]  # 初始区间开始值
-
-        for i in range(1, len(numbers)):
-            # 如果当前数字与前一个数字间隔超过1，
-            # 则上一个区间结束，记录当前区间的开始与结束
-            if numbers[i] - numbers[i - 1] != 1:
-                end = numbers[i - 1]  # 则该数字是当前连续区间的终点
-                ranges.append((start, end))
-                start = numbers[i]  # 开始下一个连续区间
-        # 添加最后一个区间
-        ranges.append((start, numbers[-1]))
-        return ranges
+        unified = {}
+        previous = []
+        for key in sorted(raw_regions):
+            previous = [previous[i] if i < len(previous) and self.are_similar(box, previous[i]) else box
+                        for i, box in enumerate(raw_regions[key])]
+            unified[key] = previous
+        return unified
 
     @staticmethod
     def find_continuous_ranges_with_same_mask(subtitle_frame_no_box_dict):
-        numbers = sorted(list(subtitle_frame_no_box_dict.keys()))
         ranges = []
-        start = numbers[0]  # 初始区间开始值
-        for i in range(1, len(numbers)):
-            # 如果当前帧号与前一个帧号间隔超过1，
-            # 则上一个区间结束，记录当前区间的开始与结束
-            if numbers[i] - numbers[i - 1] != 1:
-                end = numbers[i - 1]  # 则该数字是当前连续区间的终点
-                ranges.append((start, end))
-                start = numbers[i]  # 开始下一个连续区间
-            # 如果当前帧号与前一个帧号间隔为1，且当前帧号对应的坐标点与上一帧号对应的坐标点不一致
-            # 记录当前区间的开始与结束
-            if numbers[i] - numbers[i - 1] == 1:
-                if subtitle_frame_no_box_dict[numbers[i]] != subtitle_frame_no_box_dict[numbers[i - 1]]:
-                    end = numbers[i - 1]  # 则该数字是当前连续区间的终点
-                    ranges.append((start, end))
-                    start = numbers[i]  # 开始下一个连续区间
-        # 添加最后一个区间
-        ranges.append((start, numbers[-1]))
+        for number in sorted(subtitle_frame_no_box_dict):
+            if (ranges and ranges[-1][1] == number-1
+                    and subtitle_frame_no_box_dict[number] == subtitle_frame_no_box_dict[number-1]):
+                ranges[-1] = (ranges[-1][0], number)
+            else:
+                ranges.append((number, number))
         return ranges
 
     @staticmethod
@@ -413,7 +347,7 @@ class SubtitleDetect:
                 prev_end = expanded[-1][1] if expanded else float('-inf')
                 next_start = intervals[i + 1][0] if i + 1 < len(intervals) else float('inf')
                 half = (target_length - 1) // 2
-                new_start = max(start - half, prev_end + 1)
+                new_start = max(1, start - half, prev_end + 1)
                 new_end = min(start + half, next_start - 1)
                 if new_end < new_start:
                     new_start, new_end = start, start

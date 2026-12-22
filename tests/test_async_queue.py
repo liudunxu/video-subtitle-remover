@@ -267,6 +267,17 @@ class HandlerContractTest(unittest.TestCase):
             self.assertEqual(handler.responses[0][1]['job_store_id'], manager.store_id)
             manager.owner_file.close()
 
+    def test_public_status_includes_schema_and_relative_download(self):
+        handler = self.handler('/api/jobs/done', {})
+        with patch.object(api, '_async_manager') as manager:
+            manager.return_value.public.return_value = {
+                'job_id': 'done', 'status': 'succeeded', 'download_url': '/download/done/result.mp4'}
+            handler.do_GET()
+        status, body = handler.responses[0]
+        self.assertEqual(status, 200)
+        self.assertEqual(body['api_schema_version'], api.API_SCHEMA_VERSION)
+        self.assertEqual(body['download_url'], '/download/done/result.mp4')
+
     def test_store_mismatch_neither_reads_nor_reserves_job(self):
         with tempfile.TemporaryDirectory() as root:
             manager = AsyncJobs(root, None, lambda _: None, threading.RLock())

@@ -62,14 +62,15 @@ class BaseNetwork(nn.Module):
 
 
 class InpaintGenerator(BaseNetwork):
+    patchsize = [(80, 15), (32, 6), (10, 5), (5, 3)]
+
     def __init__(self, init_weights=True):
         super(InpaintGenerator, self).__init__()
         channel = 256
         stack_num = 8
-        patchsize = [(80, 15), (32, 6), (10, 5), (5, 3)]
         blocks = []
         for _ in range(stack_num):
-            blocks.append(TransformerBlock(patchsize, hidden=channel))
+            blocks.append(TransformerBlock(self.patchsize, hidden=channel))
         self.transformer = nn.Sequential(*blocks)
 
         self.encoder = nn.Sequential(
@@ -138,11 +139,11 @@ class Attention(nn.Module):
     """
 
     def forward(self, query, key, value):
-        scores = torch.matmul(query, key.transpose(-2, -1)
-                              ) / math.sqrt(query.size(-1))
+        scores = torch.matmul(query, key.transpose(-2, -1))
+        scores.div_(math.sqrt(query.size(-1)))
         p_attn = F.softmax(scores, dim=-1)
         p_val = torch.matmul(p_attn, value)
-        return p_val, p_attn
+        return p_val
 
 
 class MultiHeadedAttention(nn.Module):
@@ -188,15 +189,7 @@ class MultiHeadedAttention(nn.Module):
             value = value.view(b, t, d_k, out_h, height, out_w, width)
             value = value.permute(0, 1, 3, 5, 2, 4, 6).contiguous().view(
                 b,  t*out_h*out_w, d_k*height*width)
-            '''
-            # 2) Apply attention on all the projected vectors in batch.
-            tmp1 = []
-            for q,k,v in zip(torch.chunk(query, b, dim=0), torch.chunk(key, b, dim=0), torch.chunk(value, b, dim=0)):
-                y, _ = self.attention(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0))
-                tmp1.append(y)
-            y = torch.cat(tmp1,1)
-            '''
-            y, _ = self.attention(query, key, value)
+            y = self.attention(query, key, value)
             # 3) "Concat" using a view and apply a final linear.
             y = y.view(b, t, out_h, out_w, d_k, height, width)
             y = y.permute(0, 1, 4, 2, 5, 3, 6).contiguous().view(bt, d_k, h, w)

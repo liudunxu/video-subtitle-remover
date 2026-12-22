@@ -586,13 +586,14 @@ class ReferenceSelectionTest(unittest.TestCase):
         model.model = Mock()
         model.model.encoder.side_effect = lambda x: torch.arange(len(x), dtype=torch.float32).reshape(-1, 1, 1, 1)
         observed = []
-        def infer(feats, masks):
+        def infer(feats):
             observed.append(feats[:, 0, 0, 0].tolist())
             return feats
         model.model.infer.side_effect = infer
         model.model.decoder.side_effect = lambda feats: torch.zeros((len(feats), 3, 16, 32))
         frames = [np.full((16, 32, 3), 70, np.uint8) for _ in range(4)]
         masks = [np.zeros((16, 32), np.uint8) for _ in frames]
+        masks[0][4:8, 10:15] = 255
         model.inpaint([f.copy() for f in frames], [m.copy() for m in masks], extra_reference_indices=[2, 2])
         self.assertEqual(observed[0], [0, 1, 2, 3])
         self.assertTrue(all(len(ids) == len(set(ids)) for ids in observed))

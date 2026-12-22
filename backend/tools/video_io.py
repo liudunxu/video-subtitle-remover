@@ -1,9 +1,7 @@
-import os
 import queue
 import subprocess
 import threading
 
-import cv2
 import numpy as np
 
 from .ffmpeg_cli import FFmpegCLI
@@ -25,12 +23,17 @@ class FramePrefetcher:
         self._buffer = queue.Queue(maxsize=buffer_size)
         self._stopped = False
         self._read_count = 0
+        self._eof = False
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
         self._thread.start()
 
     def _read_loop(self):
         while not self._stopped:
-            ret, frame = self.cap.read()
+            try:
+                ret, frame = self.cap.read()
+            except Exception as error:
+                self._buffer.put((False, error))
+                break
             self._buffer.put((ret, frame))
             if not ret:
                 break
@@ -45,8 +48,14 @@ class FramePrefetcher:
         queue.get() 上永久死锁（表现为进度到 100% 后完全无活动）。
         超时后当作 EOF 返回，打破死锁；正常解码单帧远低于超时阈值，不受影响。
         """
+        if self._eof:
+            return False, None
         try:
-            return self._buffer.get(timeout=_EOF_TIMEOUT)
+            ok, frame = self._buffer.get(timeout=_EOF_TIMEOUT)
+            self._eof = not ok
+            if not ok and isinstance(frame, Exception):
+                raise frame
+            return ok, frame
         except queue.Empty:
             print(
                 f"[phase] prefetcher: no frame for {_EOF_TIMEOUT}s after "
@@ -54,7 +63,8 @@ class FramePrefetcher:
                 f"treating as EOF to break deadlock",
                 flush=True,
             )
-            return (False, None)
+            self._eof = True
+            return False, None
 
     def get(self, propId):
         return self.cap.get(propId)
@@ -67,11 +77,8 @@ class FramePrefetcher:
                 self._buffer.get_nowait()
         except queue.Empty:
             pass
-        # 读线程若仍存活，说明它卡在 cap.read()（EOF 挂起）不会退出；
-        # join 只会白等。它是 daemon，随进程退出即可，cap.release()
-        # 在线程阻塞时调用也是安全的（运行时已验证）。
-        if not self._thread.is_alive():
-            self._thread.join(timeout=5)
+        # Let a pending read/put finish before the caller releases the capture.
+        self._thread.join(timeout=1)
 
     def release(self):
         self.stop()
@@ -84,7 +91,7 @@ class FFmpegVideoWriter:
     接口兼容 cv2.VideoWriter（write/release）。
     """
 
-    def __init__(self, output_path, fps, size, crf=18, preset="fast", strict=False):
+    def __init__(self, output_path, fps, size, crf=18, preset="fast", strict=True):
         self.strict = strict
         w, h = size
         cmd = [
@@ -115,7 +122,7 @@ class FFmpegVideoWriter:
         if frame.dtype != np.uint8:
             frame = np.clip(frame, 0, 255).astype(np.uint8)
         try:
-            self._process.stdin.write(frame.tobytes())
+            self._process.stdin.write(np.ascontiguousarray(frame))
         except BrokenPipeError:
             if self.strict:
                 raise RuntimeError('FFmpeg stopped accepting video frames')

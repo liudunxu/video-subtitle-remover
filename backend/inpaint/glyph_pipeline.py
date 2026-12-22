@@ -53,7 +53,7 @@ def _disk_map(stack, path, shape, mode='w+'):
 def _mask_hash(masks):
     digest = hashlib.sha256()
     for mask in masks:
-        digest.update(mask.tobytes())
+        digest.update(np.ascontiguousarray(mask))
     return digest.hexdigest()
 
 
@@ -111,7 +111,7 @@ def _scan(video_path, detector, area, band, step, raw_path, progress, expected_c
         boxes.append(lines)
         crop = frame[by0:by1]
         mask = outlined_local_mask(crop, lines, local_area) if index in local_frames else glyph_mask(crop, lines)
-        output.write(mask.tobytes())
+        output.write(mask)
 
     with raw_path.open('wb') as output:
         count = 0
@@ -541,7 +541,7 @@ def _infer(video_path, masks, jobs, band_y, options, folder, progress, local_fra
             predictions = np.stack(predictions)
             if not np.isfinite(predictions).all():
                 raise RuntimeError('Model returned non-finite predictions')
-            predictions = predictions.astype(np.uint8)
+            predictions = predictions.astype(np.uint8, copy=False)
             if options['mode'] == 'sttn':
                 predictions = predictions[:, :, :, ::-1].copy()  # STTN returns RGB.
             if predictions.shape[1:] != (240, 432, 3):
@@ -618,9 +618,9 @@ def run_glyph_removal(video_path, area, options, detector, progress, mux_audio, 
     area = area or (0, height, 0, width)
     margin = max(100, options['sttn_band_margin'])
     band = (max(0, area[0]-margin), min(height, area[1]+margin))
-    # Four disk-backed mask planes plus output headroom; no full-resolution
+    # Two disk-backed mask planes plus output headroom; no full-resolution
     # source-frame cache. Temp files are removed on success and on failure.
-    needed = max(1, expected)*(band[1]-band[0])*width*4 + 512*1024**2
+    needed = max(1, expected)*(band[1]-band[0])*width*2 + 512*1024**2
     if shutil.disk_usage(video_path.parent).free < needed:
         raise OSError(f'Glyph pipeline needs about {needed/1024**3:.1f} GiB temporary free space')
     output = video_path.with_name(video_path.stem+'_glyph_'+options['mode']+'.mp4')
@@ -645,23 +645,28 @@ def run_glyph_removal(video_path, area, options, detector, progress, mux_audio, 
         local_audit['pixel_recovered_frames'] = _recover_local_gaps(
             video_path, boxes, shots, raw, area, band, local_frames, narrow_retries['regions'])
         retries = _retry_shrunk_lines(video_path, boxes, shots, raw, retry_detector, area, band, progress, local_frames)
-        stable = _disk_map(stack, folder/'stable.bin', shape)
-        stabilize_masks(raw, shots, stable)
-        progress('mask', 30, 'temporal_stabilization')
-        revised = _disk_map(stack, folder/'revised.bin', shape)
-        decoded = 0
-        for i, frame in enumerate(_read_frames(video_path)):
-            if i >= len(boxes):
-                raise RuntimeError('Frame count changed during border recovery')
-            # Unconstrained recovery would re-admit the background title strokes.
-            revised[i] = raw[i] if i in local_frames else raw[i] | recover_vertical_border(frame[band[0]:band[1]], boxes[i], stable[i])
-            decoded += 1
-            if i % 24 == 0:
-                progress('mask', 30+10*decoded/len(boxes), 'recover_outline')
-        if decoded != len(boxes):
-            raise RuntimeError('Incomplete decode during border recovery')
         masks = _disk_map(stack, folder/'final.bin', shape)
-        stabilize_masks(revised, shots, masks, base=stable, original_raw=raw)
+        stabilize_masks(raw, shots, masks)
+        progress('mask', 30, 'temporal_stabilization')
+        last_border = max((i for i, lines in enumerate(boxes) if lines and i not in local_frames), default=-1)
+        if last_border >= 0:
+            frames = _read_frames(video_path)
+
+            def border(i):
+                if i > last_border:
+                    return None
+                frame = next(frames, None)
+                if frame is None:
+                    raise RuntimeError('Incomplete decode during border recovery')
+                if i % 24 == 0:
+                    progress('mask', 30+10*(i+1)/len(boxes), 'recover_outline')
+                if boxes[i] and i not in local_frames:
+                    return recover_vertical_border(frame[band[0]:band[1]], boxes[i], masks[i])
+
+            try:
+                stabilize_masks(raw, shots, masks, recover=border)
+            finally:
+                frames.close()
         outline_retries = _supplement_outline_rows(video_path, masks, detector, area, band,
                                                    overlap_frames, progress)
         ocr_frames += outline_retries['ocr_calls']

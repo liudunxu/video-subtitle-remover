@@ -1,11 +1,9 @@
 FROM python:3.12
 
-RUN --mount=type=cache,target=/root/.cache,sharing=private \
-    apt update && \
-    apt install -y libgl1-mesa-glx && \
-    true
+RUN apt-get update && apt-get install -y --no-install-recommends libgl1 ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 
-ADD . /vsr
+COPY requirements.txt /vsr/
 ARG CUDA_VERSION=12.6
 ARG HARDWARD_ACCELERATOR="cuda"
 
@@ -34,8 +32,15 @@ RUN --mount=type=cache,target=/root/.cache,sharing=private \
 # 如果是 CPU 版本，执行 CPU 特定设置
 RUN --mount=type=cache,target=/root/.cache,sharing=private \
     if [ "${HARDWARD_ACCELERATOR}" = "cpu" ]; then \
+        pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cpu && \
         pip install "numpy<2" paddlepaddle==3.0 && \
-        pip install -r /vsr/requirements.txt && \
+        pip install -r /vsr/requirements.txt; \
+    fi
+
+COPY backend/ /vsr/backend/
+COPY LICENSE README.md pyproject.toml api.py async_jobs.py /vsr/
+COPY licenses/ /vsr/licenses/
+RUN if [ "${HARDWARD_ACCELERATOR}" = "cpu" ]; then \
         sed -i 's/HARDWARD_ACCELERATION_OPTION *= *.*/HARDWARD_ACCELERATION_OPTION = False/g' /vsr/backend/config.py; \
     fi
 

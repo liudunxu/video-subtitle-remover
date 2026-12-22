@@ -140,6 +140,10 @@ curl --fail --location \
 
 ### 修改依赖、CUDA、系统包或模型权重
 
+镜像使用 `requirements.txt` 和 `docker/Dockerfile.gpu` 中的固定版本。重建后确认 `ffmpeg`、`ffprobe` 和 `libx264` 可用，OpenCV 使用 PaddleX 依赖的同一份 `opencv-contrib-python`。LaMa 与 ProPainter 权重首次使用时从分片合并，模型目录需可写。长片还要按 [Glyph 磁盘估算](glyph_pipeline.md#资源与验证边界) 预留临时空间。
+
+分发镜像或提供商业服务前，核对第三方代码与权重许可，特别是 [ProPainter 非商业使用限制](../licenses/ProPainter.txt)。
+
 必须重建并发布镜像，然后创建或重建实例使用新 digest。仅重启不会更新这些 baked 内容。
 
 手动构建：

@@ -50,15 +50,6 @@ RUN python --version \
 
 WORKDIR /app
 
-COPY requirements.txt pyproject.toml README.md api.py async_jobs.py /app/
-COPY backend/ /app/backend/
-COPY docker/entrypoint-api-gpu.sh /usr/local/bin/vsr-api-gpu-entrypoint
-COPY docker/runtime_code.sh /usr/local/lib/vsr-runtime-code.sh
-
-RUN chmod +x /usr/local/bin/vsr-api-gpu-entrypoint \
-    && chmod +x /usr/local/lib/vsr-runtime-code.sh \
-    && chmod +x /app/backend/ffmpeg/linux_x64/ffmpeg
-
 # PaddleOCR 3.4.0 uses PaddleX internally, so PaddleX is pinned near that stack
 # instead of floating to the latest release. PyTorch/torchvision come from the
 # base image and are checked below. numpy<2 is pinned up front so Paddle does
@@ -68,6 +59,7 @@ RUN python -m pip install \
     paddlepaddle-gpu==${PADDLE_VERSION} \
     --extra-index-url ${PADDLE_CUDA_INDEX}
 
+COPY requirements.txt /app/
 RUN python -m pip install \
     onnxruntime-gpu==${ONNXRUNTIME_GPU_VERSION} \
     paddlex==${PADDLEX_VERSION} \
@@ -109,6 +101,13 @@ print(f"  onnxruntime_providers={providers}")
 print(f"  paddleocr={metadata.version('paddleocr')}")
 print(f"  paddlex={metadata.version('paddlex')}")
 PY
+
+COPY backend/ /app/backend/
+COPY pyproject.toml README.md LICENSE api.py async_jobs.py /app/
+COPY licenses/ /app/licenses/
+COPY --chmod=755 docker/entrypoint-api-gpu.sh /usr/local/bin/vsr-api-gpu-entrypoint
+COPY --chmod=755 docker/runtime_code.sh /usr/local/lib/vsr-runtime-code.sh
+RUN chmod +x /app/backend/ffmpeg/linux_x64/ffmpeg
 
 EXPOSE 6006
 

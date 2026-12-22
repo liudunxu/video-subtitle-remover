@@ -1,5 +1,4 @@
-filesplit==3.0.2
-opencv-python==4.11.0.86
+opencv-contrib-python==4.10.0.84
 scikit-image==0.25.2
 tqdm==4.67.1
 # numpy < 2：paddle 3.0 的 wheel 基于 numpy 1.x 构建（Docker 镜像构建
@@ -17,16 +16,4 @@ Pillow
 scipy
 requests
 python-multipart==0.0.20
-# torch and torchvision are installed separately (see Dockerfile for platform-specific versions)
-
-# Training only
-#matplotlib
-#lpips
-#tensorboardX
-
-# Hardware acceleration
-#onnxruntime-gpu==1.20.1; sys_platform == 'linux'
-
-# do not upgrade, windows 10/11 compatable issues, check hardware_acclerator.py:100
-#onnxruntime-directml==1.20.1; sys_platform == 'win32'
-#onnxruntime==1.22.0; sys_platform == 'darwin'
+# Select the Torch and Paddle wheels for your device in pyproject.toml.

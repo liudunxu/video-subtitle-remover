@@ -4,6 +4,8 @@ Glyph extraction is guarded by local outlined-pixel recovery inside OCR lines.
 This is still not a general model for colored/moving subtitles.
 Coordinates are (xmin, xmax, ymin, ymax), intervals are zero-based [start, stop).
 """
+from collections import deque
+
 import cv2
 import numpy as np
 
@@ -73,12 +75,7 @@ def find_shrunk_lines(boxes, shots):
     return targets
 
 def _glyph_mask_core(frame, boxes, radius=5):
-    """Sample-specific white lettering: bright seeds, connected AA, outline padding.
-
-    Not a general text segmentation model. OCR bounds confine candidates, then
-    bright seeds must have a nearby dark border to reject clothing highlights.
-    The 5px radius covers this clip's black outline/shadow; no rectangle fallback.
-    """
+    """Require a bright interior and a nearby dark outline inside the OCR line."""
     mask = np.zeros(frame.shape[:2], np.uint8)
     for x0, x1, y0, y1 in boxes:
         x0, y0 = max(0, x0-3), max(0, y0-3)
@@ -90,23 +87,15 @@ def _glyph_mask_core(frame, boxes, radius=5):
         support = ((value >= 165) & (saturation <= 80)).astype(np.uint8)
         n, labels, stats, _ = cv2.connectedComponentsWithStats(support, 8)
         dark_near = cv2.dilate((value < 140).astype(np.uint8), np.ones((9, 9), np.uint8))
-        keep = np.zeros_like(support)
-        for label in range(1, n):
-            x, y, w, h, area = stats[label]
-            pixels = labels == label
-            seed_count = np.count_nonzero(seeds & pixels)
-            if area < 4 or seed_count < 3 or h < 3:
-                continue
-            # Bright shirt/backlight regions continue across OCR crop edges;
-            # real glyph interiors sit inside the padded box in this sample.
-            if x == 0 or y == 0 or x+w >= crop.shape[1] or y+h >= crop.shape[0]:
-                continue
-            if area > 0.25 * crop.shape[0] * crop.shape[1]:
-                continue
-            if np.count_nonzero(pixels & (dark_near > 0)) / area < 0.15:
-                continue
-            keep[pixels] = 255
-        mask[y0:y1, x0:x1] |= keep
+        # Count evidence once per crop instead of rescanning it for every component.
+        x, y, w, h, area = stats.T
+        seed_count = np.bincount(labels[seeds], minlength=n)
+        dark_count = np.bincount(labels[dark_near > 0], minlength=n)
+        keep = ((area >= 4) & (seed_count >= 3) & (h >= 3) &
+                (x > 0) & (y > 0) & (x+w < crop.shape[1]) & (y+h < crop.shape[0]) &
+                (area <= .25*support.size) & (dark_count >= .15*area))
+        keep[0] = False
+        mask[y0:y1, x0:x1] |= keep[labels].astype(np.uint8)*255
     return cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1, 2*radius+1)))
 
 
@@ -120,6 +109,8 @@ def glyph_mask(frame, boxes, radius=5):
     turning the entire line (and its glyph gaps) into a repaint rectangle.
     Uniform highlights alone do not trigger this coverage guard.
     """
+    if not boxes:
+        return np.zeros(frame.shape[:2], np.uint8)
     mask = _glyph_mask_core(frame, boxes, radius)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1, 2*radius+1))
     for bx0, bx1, by0, by1 in boxes:
@@ -137,16 +128,12 @@ def glyph_mask(frame, boxes, radius=5):
         outlined = seeds & (contrast >= 30)
         support = ((value >= 165) & (saturation <= 80)).astype(np.uint8)
         n, labels, stats, _ = cv2.connectedComponentsWithStats(support, 8)
-        symbols = np.zeros_like(support)
-        for label in range(1, n):
-            x, y, w, h, area = stats[label]
-            pixels = labels == label
-            if area < 2 or h > .6*height or area > .1*height*(bx1-bx0):
-                continue
-            if x == 0 or y == 0 or x+w >= crop.shape[1] or y+h >= crop.shape[0]:
-                continue
-            if np.any(pixels & outlined):
-                symbols[pixels] = 255
+        x, y, w, h, area = stats.T
+        keep = ((area >= 2) & (h <= .6*height) & (area <= .1*height*(bx1-bx0)) &
+                (x > 0) & (y > 0) & (x+w < crop.shape[1]) & (y+h < crop.shape[0]) &
+                (np.bincount(labels[outlined], minlength=n) > 0))
+        keep[0] = False
+        symbols = keep[labels].astype(np.uint8)*255
         local = mask[y0:y1, x0:x1]
         local |= cv2.dilate(symbols, kernel)
         iy0, iy1 = max(0, by0-y0), min(y1-y0, by1-y0)
@@ -205,6 +192,8 @@ def _recover_clipped_symbols(frame, boxes, base, radius):
                 continue
             extra[y0:y1, x0:x1][pixels] = 255
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (radius*2+1, radius*2+1))
+    if not extra.any():
+        return base
     return base | cv2.dilate(extra, kernel)
 
 
@@ -214,76 +203,106 @@ def resize_model_mask(mask, size=(432, 240)):
     return cv2.dilate((small > 0).astype(np.uint8)*255, np.ones((3, 3), np.uint8))
 
 
-def recover_vertical_border(frame,boxes,existing):
-    result=np.zeros(frame.shape[:2],np.uint8)
-    for bx0,bx1,by0,by1 in boxes:
-        x0=max(0,bx0-3);x1=min(frame.shape[1],bx1+4)
-        y0=max(0,by0-12);y1=min(frame.shape[0],by1+13)
-        crop=frame[y0:y1,x0:x1];hsv=cv2.cvtColor(crop,cv2.COLOR_BGR2HSV)
-        saturation,value=hsv[:,:,1],hsv[:,:,2]
-        seeds=(value>=210)&(saturation<=55)
-        inside=np.zeros(seeds.shape,bool)
-        inside[max(0,by0-y0):by1-y0,max(0,bx0-x0):bx1-x0]=True
-        support=((value>=165)&(saturation<=80)).astype(np.uint8)
-        n,labels,stats,_=cv2.connectedComponentsWithStats(support,8)
-        dark=cv2.dilate((value<140).astype(np.uint8),np.ones((9,9),np.uint8))
-        keep=np.zeros_like(support)
-        for k in range(1,n):
-            x,y,w,h,area=stats[k];pixels=labels==k
-            if area<4 or h<3 or np.count_nonzero(pixels&seeds&inside)<3:continue
-            if h<.5*(by1-by0) or not by0<=y0+y+h/2<=by1:continue
-            if x==0 or y==0 or x+w>=crop.shape[1] or y+h>=crop.shape[0]:continue
-            if area>.25*crop.shape[0]*crop.shape[1]:continue
-            if np.count_nonzero(pixels&(dark>0))/area<.15:continue
-            # Local coverage recovery may cover most of a clipped letter but
-            # still miss its descender. Skip only fully covered components.
-            if np.all(existing[y0:y1,x0:x1][pixels]>0):continue
-            # Only recover components crossing the old padded crop's horizontal
-            # border; unrelated candidates newly exposed by wider context stay out.
-            borders=[by0-3-y0,by1+3-y0]
-            if not any(0<=r<len(pixels) and np.any(pixels[r]) for r in borders):continue
-            keep[pixels]=255
-        result[y0:y1,x0:x1]|=keep
-    return cv2.dilate(result,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(11,11)))
+def recover_vertical_border(frame, boxes, existing):
+    """Recover only components crossing the original padded OCR border."""
+    result = np.zeros(frame.shape[:2], np.uint8)
+    for bx0, bx1, by0, by1 in boxes:
+        x0, x1 = max(0, bx0-3), min(frame.shape[1], bx1+4)
+        y0, y1 = max(0, by0-12), min(frame.shape[0], by1+13)
+        hsv = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+        saturation, value = hsv[:, :, 1], hsv[:, :, 2]
+        seeds = (value >= 210) & (saturation <= 55)
+        support = ((value >= 165) & (saturation <= 80)).astype(np.uint8)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(support, 8)
+        borders = [r for r in (by0-3-y0, by1+3-y0) if 0 <= r < len(labels)]
+        candidates = np.unique(labels[borders])
+        if not candidates.any():
+            continue
+        dark = cv2.dilate((value < 140).astype(np.uint8), np.ones((9, 9), np.uint8))
+        for k in candidates:
+            if k == 0:
+                continue
+            x, y, w, h, area = stats[k]
+            if area < 4 or h < max(3, .5*(by1-by0)) or not by0 <= y0+y+h/2 <= by1:
+                continue
+            if x == 0 or y == 0 or x+w >= labels.shape[1] or y+h >= labels.shape[0]:
+                continue
+            if area > .25*support.size:
+                continue
+            pixels = labels == k
+            inside = np.s_[by0-y0:by1-y0, bx0-x0:bx1-x0]
+            if np.count_nonzero(pixels[inside] & seeds[inside]) < 3:
+                continue
+            if np.count_nonzero(pixels & (dark > 0))/area < .15:
+                continue
+            if not np.all(existing[y0:y1, x0:x1][pixels]):
+                result[y0:y1, x0:x1][pixels] = 255
+    if not result.any():
+        return result
+    return cv2.dilate(result, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
 
-def stabilize_masks(raw, shots, destination, base=None, original_raw=None):
-    """Keep empty frames empty, and never propagate through a shot boundary.
 
-    Revision pass propagates only newly recovered border pixels, preserving the
-    first pass exactly as in the validated experiment.
+def stabilize_masks(raw, shots, destination, recover=None):
+    """Compare each pair once, retaining only two previous unpropagated masks.
+
+    The border pass reads the first pass at i before updating it. Only new
+    border pixels may propagate, never a previous neighbor's contribution.
     """
     for a, b in shots:
+        previous = deque(maxlen=2)
         for i in range(a, b):
-            destination[i] = raw[i] if base is None else base[i] | raw[i]
-            if not np.any(raw[i]):
-                continue
-            for j in range(max(a, i-2), min(b, i+3)):
-                union = np.count_nonzero(raw[i] | raw[j])
-                if union and np.count_nonzero(raw[i] & raw[j]) / union >= .75:
-                    delta = raw[j] if original_raw is None else raw[j] & ~original_raw[j]
-                    destination[i] |= delta
+            current = raw[i]
+            if recover is None:
+                destination[i] = current
+                delta = current
+            else:
+                delta = recover(i)
+                if delta is not None:
+                    delta = delta & ~current
+                    if delta.any():
+                        current = current | delta
+                        destination[i] |= delta
+                    else:
+                        delta = None
+            count = cv2.countNonZero(current)
+            for j, other, other_count, other_delta in previous:
+                if not count or not other_count or (delta is None and other_delta is None):
+                    continue
+                if min(count, other_count) < .75 * max(count, other_count):
+                    continue
+                overlap = cv2.countNonZero(cv2.bitwise_and(current, other))
+                if overlap >= .75 * (count + other_count - overlap):
+                    if other_delta is not None:
+                        destination[i] |= other_delta
+                    if delta is not None:
+                        destination[j] |= delta
+            previous.append((i, current, count, delta))
 
 
 def build_windows(masks, shots, band_y, margin=80):
     """At most 80 frames, 20 overlap; one crop per shot, 10 context frames."""
     jobs = []
     for shot, (a, b) in enumerate(shots):
-        counts = np.array([np.count_nonzero(masks[i]) for i in range(a, b)])
-        active = np.flatnonzero(counts)
-        if not len(active):
-            continue
         rows = np.zeros(masks.shape[1], bool)
+        active = np.zeros(b-a, bool)
         for i in range(a, b):
-            rows |= np.any(masks[i], axis=1)
+            occupied = np.any(masks[i], axis=1)
+            rows |= occupied
+            active[i-a] = occupied.any()
+        indices = np.flatnonzero(active)
+        if not len(indices):
+            continue
         ys = np.flatnonzero(rows)
         y0, y1 = int(ys[0])-margin, int(ys[-1])+margin+1
         if y1-y0 < 240:
             mid = (y0+y1)//2
             y0, y1 = mid-120, mid+120
         y0, y1 = max(0, y0), min(masks.shape[1], y1)
-        first, last = max(a, a+int(active[0])-10), min(b, a+int(active[-1])+11)
+        first, last = max(a, a+int(indices[0])-10), min(b, a+int(indices[-1])+11)
         for start in range(first, last, 60):
             stop = min(start+80, last)
+            if not active[start-a:stop-a].any():
+                continue
             jobs.append(dict(id=len(jobs), shot=shot, start=start, stop=stop,
                              active_span=[first, last], crop_y=[y0+band_y, y1+band_y]))
             if stop == last:

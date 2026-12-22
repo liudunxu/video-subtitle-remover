@@ -77,6 +77,22 @@ class ProPainterPropagationTest(unittest.TestCase):
         for result, baseline in zip(actual[:3], expected[:3]):
             self.assertTrue(torch.equal(result, baseline))
 
+    def test_raft_only_upsamples_final_inference_step(self):
+        import argparse
+        from backend.inpaint.video.raft import RAFT
+
+        args = argparse.Namespace(small=False, mixed_precision=False, alternate_corr=False)
+        with torch.random.fork_rng(devices=[]), torch.inference_mode():
+            torch.manual_seed(42)
+            model = RAFT(args).eval()
+            images = torch.randn(2, 1, 3, 128, 128)
+            steps = model(*images, iters=3, test_mode=False)
+            self.assertEqual(len(steps), 3)
+            with patch.object(model, 'upsample_flow', wraps=model.upsample_flow) as upsample:
+                _, actual = model(*images, iters=3, test_mode=True)
+                upsample.assert_called_once()
+            self.assertTrue(torch.equal(actual, steps[-1]))
+
 
 if __name__ == '__main__':
     unittest.main()

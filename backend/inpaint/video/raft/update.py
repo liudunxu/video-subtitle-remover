@@ -103,7 +103,7 @@ class SmallUpdateBlock(nn.Module):
         self.gru = ConvGRU(hidden_dim=hidden_dim, input_dim=82+64)
         self.flow_head = FlowHead(hidden_dim, hidden_dim=128)
 
-    def forward(self, net, inp, corr, flow):
+    def forward(self, net, inp, corr, flow, upsample=True):
         motion_features = self.encoder(flow, corr)
         inp = torch.cat([inp, motion_features], dim=1)
         net = self.gru(net, inp)
@@ -131,8 +131,8 @@ class BasicUpdateBlock(nn.Module):
         net = self.gru(net, inp)
         delta_flow = self.flow_head(net)
 
-        # scale mask to balence gradients
-        mask = .25 * self.mask(net)
+        # Scale mask to balance gradients.
+        mask = .25 * self.mask(net) if upsample else None
         return net, mask, delta_flow
 
 

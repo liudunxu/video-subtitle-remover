@@ -6,7 +6,12 @@
 .ruff_cache
 .mypy_cache
 .claude
+.qoder
+.venv/
+output/
 config/
+backend/models/big-lama/big-lama.pt
+backend/models/propainter/ProPainter.pth
 
 # Dev-only content (not referenced by docker/Dockerfile or docker/Dockerfile.gpu)
 design/

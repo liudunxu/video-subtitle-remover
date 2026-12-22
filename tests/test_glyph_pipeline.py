@@ -203,6 +203,34 @@ class GlyphMaskTest(unittest.TestCase):
         self.assertTrue(np.all(result[4, 10:20, 9] == 255))
         self.assertFalse(result[1, :, 9].any())
 
+    def test_rolling_recovery_matches_two_full_stabilization_passes(self):
+        raw = np.zeros((12, 20, 30), np.uint8)
+        raw[:, 5:15, 7:23] = 255
+        raw[2, 5:15, 7:11] = 0  # IoU exactly 0.75
+        raw[4] = 0
+        shots = [(0, 7), (7, 12)]
+        extra = np.zeros_like(raw)
+        extra[1, 6, 6] = extra[6, 12, 25] = extra[8, 7, 24] = 255
+        expected = raw.copy()
+        for source, delta in ((raw, raw), (raw | extra, extra & ~raw)):
+            for a, b in shots:
+                for i in range(a, b):
+                    for j in range(max(a, i-2), min(b, i+3)):
+                        union = np.count_nonzero(source[i] | source[j])
+                        if union and np.count_nonzero(source[i] & source[j]) >= .75*union:
+                            expected[i] |= delta[j]
+        actual = np.empty_like(raw)
+        stabilize_masks(raw, shots, actual)
+        stabilize_masks(raw, shots, actual, recover=lambda i: extra[i] if extra[i].any() else None)
+        np.testing.assert_array_equal(actual, expected)
+
+    def test_skip_empty_windows_without_moving_live_context(self):
+        masks = np.zeros((240, 40, 60), np.uint8)
+        masks[[0, 239], 20, 30] = 255
+        jobs = build_windows(masks, [(0, len(masks))], 0)
+        self.assertEqual([(j['id'], j['start'], j['stop']) for j in jobs],
+                         [(0, 0, 80), (1, 180, 240)])
+
     def test_single_character_boxes_merge_before_glyph_filter(self):
         self.assertEqual(merge_line_boxes([[10, 20, 10, 40], [30, 40, 12, 42]]), [[10, 40, 10, 42]])
 
@@ -398,22 +426,38 @@ class StrictWriterTest(unittest.TestCase):
             writer.write(np.zeros((2, 2, 3), np.uint8))
 
     def test_mux_offsets_relative_to_silent_video_origin(self):
-        from backend.tools.ffmpeg_cli import FFmpegCLI
+        from backend.tools.ffmpeg_cli import FFmpegCLI, mux_audio_onto_video
         cli = Mock(ffmpeg_path='ffmpeg', ffprobe_path='ffprobe')
         with tempfile.TemporaryDirectory() as temp:
             target = Path(temp)/'output.mp4'
-            target.touch()
-            with patch.object(FFmpegCLI, 'instance', return_value=cli), patch(
-                'backend.tools.ffmpeg_cli.probe_audio_codec', return_value='aac'
-            ), patch.object(api.subprocess, 'check_output', side_effect=[
-                json.dumps({'streams': [{'start_time': '0.239'}]}).encode(),
-                json.dumps({'streams': [{'start_time': '0.125'}]}).encode(), b'',
-            ]) as run:
-                api._mux_audio_onto_video('silent.mp4', 'source.mp4', target, preserve_timestamps=True)
+            target.write_bytes(b'previous')
+
+            def execute(command, **kwargs):
+                if command[0] == 'ffprobe':
+                    start = '0.239' if command[-1] == 'source.mp4' else '0.125'
+                    return json.dumps({'streams': [{'codec_type': 'video', 'start_time': start},
+                                                   {'codec_type': 'audio', 'codec_name': 'aac'}]})
+                Path(command[-1]).write_bytes(b'new')
+                self.assertEqual(target.read_bytes(), b'previous')
+
+            with patch.object(FFmpegCLI, 'instance', return_value=cli), patch.object(subprocess, 'check_output', side_effect=execute) as run:
+                mux_audio_onto_video('silent.mp4', 'source.mp4', target)
+            self.assertEqual(target.read_bytes(), b'new')
             command = run.call_args.args[0]
             self.assertAlmostEqual(float(command[command.index('-itsoffset')+1]), .114)
             self.assertIn('-copyts', command)
             self.assertNotIn('-shortest', command)
+
+    def test_mux_empty_result_preserves_previous_output(self):
+        from backend.tools.ffmpeg_cli import mux_audio_onto_video
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp)/'output.mp4'
+            target.write_bytes(b'previous')
+            with patch.object(subprocess, 'check_output', return_value='{"streams":[{"codec_type":"video"}]}'):
+                with self.assertRaisesRegex(RuntimeError, 'FFmpeg'):
+                    mux_audio_onto_video('silent.mp4', 'source.mp4', target)
+            self.assertEqual(target.read_bytes(), b'previous')
+            self.assertEqual(list(Path(temp).iterdir()), [target])
 
 
 class CompositionAndCleanupTest(unittest.TestCase):

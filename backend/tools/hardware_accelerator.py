@@ -63,7 +63,7 @@ class HardwareAccelerator:
                     continue
                 print(f'检测到 ONNX 执行提供程序: {provider}')
                 self.__onnx_providers.append(provider)
-        except ModuleNotFoundError as e:
+        except ModuleNotFoundError:
             print('ONNX 运行环境未安装，已跳过。')
 
     def has_accelerator(self):
@@ -143,7 +143,6 @@ class HardwareAccelerator:
                 try:
                     import torch_directml
                     return torch_directml.device(torch_directml.default_device())
-                    self.__dml = True
                 except:
                     traceback.print_exc()
                     self.__dml = False

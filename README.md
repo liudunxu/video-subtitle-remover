@@ -2,222 +2,97 @@
 
 # Video Subtitle Remover
 
-![License](https://img.shields.io/badge/License-Apache%202.0-red.svg)
-![Python](https://img.shields.io/badge/Python-3.11+-blue.svg)
-![OS](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-green.svg)
+从视频画面里定位并擦除硬字幕，提供本地 CLI、同步 HTTP API 和可恢复的异步任务队列。使用原分辨率像素坐标选择字幕区域，支持自动定位。单独的软字幕轨可以直接用封装工具移除，无需 AI 重绘。
 
-Video Subtitle Remover（VSR）使用 OCR 定位硬字幕，再通过 STTN、LaMa、ProPainter 或 OpenCV 修复字幕区域，输出保持原始分辨率的视频。
+[HTTP API](docs/api.md) · [Glyph 算法与审计](docs/glyph_pipeline.md) · [Vast.ai 部署](docs/vast_ai_gpu_service_runbook_zh.md) · [开发约定](AGENTS.md)
 
-本仓库面向 **HTTP API 与 GPU 服务化部署**，同时保留命令行工具；桌面 GUI 已移除。
+## 先选处理方式
 
-## 功能
+| 需求 | 推荐起点 | 取舍 |
+|---|---|---|
+| 通用字幕、未知画面 | API 默认 `mode=sttn`，CLI 用 `sttn-det` | OCR 定位后修复外扩的矩形，先检查遮挡物和字幕交界处 |
+| 已知字幕带、优先缩短耗时 | 传 `sub_area` 和 `ocr_preset=fast` | 跳过区域搜索，限制 OCR 输入高度。小字漏检时改回 `default` |
+| 白字深描边、纹理背景 | `mode=sttn` 和 `mask_strategy=glyph` | 按字形修复，通常改动范围更小，需要额外扫描和临时磁盘 |
+| 字幕很短或快速切换 | `ocr_sample_step=1` | 逐帧 OCR，检测开销更高 |
+| 只需遮挡文字 | `mode=blur_cover` | 局部模糊，仍有可见痕迹 |
 
-- 自动检测字幕区域，也支持调用方指定 `[ymin, ymax, xmin, xmax]`。
-- 默认使用检测框生成矩形掩膜；可选 `glyph` 逐帧提取白色描边字形，减少整行背景重绘。
-- 提供同步/异步擦除、区域检测、进度查询和结果下载接口。
-- 保留源视频分辨率、音频和音视频起始偏移；无音轨时输出无声视频。
-- 支持 NVIDIA CUDA；CPU、macOS 和 DirectML 可运行传统路径，但 Glyph 的非 CUDA 设备主要用于回退，不代表已完成画质验证。
+先用包含换字、切镜和运动的片段对照原片。彩字、半透明字、复杂运动和题头文字可能漏擦或误擦。修边、残字清理、复检模糊默认关闭，按残留类型逐项试用。使用 ProPainter 前请先核对[许可](#来源与许可)。
 
-## 文档导航
+## 安装
 
-- [API 参考](docs/api.md)：端点、请求示例、参数、错误码、异步任务与环境变量。
-- [Glyph 处理流程](docs/glyph_pipeline.md)：当前 `glyph_v5` 的掩膜补检、标题保护、推理和审计行为。
-- [Vast.ai 运维手册](docs/vast_ai_gpu_service_runbook_zh.md)：镜像、启动、验证、更新和销毁。
-- [AGENTS.md](AGENTS.md)：开发与自动化 agent 必须遵守的项目约定。
-
-## 快速开始
-
-### 环境要求
-
-- Python 3.11+
-- FFmpeg：本地运行需能使用项目内置或系统 FFmpeg；GPU Docker 镜像已包含。
-- NVIDIA GPU 推荐使用 Docker/CUDA 环境。模型权重已按项目现有目录组织，不要在未确认来源时下载替换。
-
-### 安装
+使用 [uv](https://docs.astral.sh/uv/getting-started/installation/) 和 Python 3.11 或 3.12。请安装带 `libx264` 的 [FFmpeg](https://ffmpeg.org/download.html)，确保 `ffmpeg` 和 `ffprobe` 都在 PATH。源码仓库附带部分平台的 FFmpeg，wheel 使用系统版本。首次使用 LaMa 或 ProPainter 时会在对应模型目录内合并权重分片，需要写权限。
 
 ```bash
-git clone https://github.com/liudunxu/video-subtitle-remover.git
+git clone --depth 1 https://github.com/liudunxu/video-subtitle-remover.git
 cd video-subtitle-remover
-
-# NVIDIA GPU（CUDA 12.6）
-uv sync --extra cuda12
-
-# 其他环境三选一
-uv sync --extra cpu       # CPU
-uv sync --extra macos     # Apple Silicon
-uv sync --extra directml  # Windows AMD/Intel GPU
+ffmpeg -version
+ffprobe -version
+uv sync --python 3.12 --extra cpu
 ```
 
-依赖版本以 `pyproject.toml` 为准。使用 pip 时先安装 `requirements.txt`，再按平台安装 PyTorch、PaddlePaddle 和 ONNX Runtime；不要混用不同 CUDA 系列的 wheel。
+上例用于 CPU。按平台将 `cpu` 换成 **一个** 对应的依赖组，Apple Silicon 用 `macos`，NVIDIA CUDA 12.6 用 `cuda12`，Windows AMD/Intel 用 `directml`。不要混装不同硬件组。后续命令使用 `--no-sync` 保留已安装的硬件依赖。版本和索引见 [pyproject.toml](pyproject.toml)。
 
-### 启动 API
+## 命令行
 
 ```bash
-uv run python api.py
-# 默认 http://127.0.0.1:6006
-
-HOST=0.0.0.0 PORT=6006 uv run python api.py
+uv run --no-sync vsr-cli -i test/test.mp4 -o output.mp4 --inpaint-mode sttn-det
+uv run --no-sync vsr-cli --help
 ```
 
-健康检查与能力查询：
+可重复传 `-c YMIN YMAX XMIN XMAX` 选择多个区域，例如在 1920×1080 视频上用 `-c 900 1050 100 1820`。省略 `-o` 时视频输出到源文件旁的 `<文件名>_no_sub.mp4`。**CLI 默认 `sttn-auto` 跳过检测，未选区域时整帧参与处理**。使用 Glyph 请走 HTTP API。
+
+## HTTP API
 
 ```bash
-curl --fail-with-body -sS http://127.0.0.1:6006/health
-curl --fail-with-body -sS http://127.0.0.1:6006/api/capabilities
+uv run --no-sync vsr-api --host 127.0.0.1 --port 6006
 ```
 
-### 使用 CLI
+在另一个终端中运行以下示例。下载示例用 [jq](https://jqlang.org/) 读取 JSON。选区按原视频的 `[ymin, ymax, xmin, xmax]` 排列，原点在左上角。删除 `sub_area` 字段可自动找字幕带。
 
 ```bash
-uv run python backend/main.py \
-  -i test/test.mp4 \
-  -o output.mp4 \
-  --inpaint-mode sttn-det
+BASE=http://127.0.0.1:6006
+curl -fsS "$BASE/health"
+curl -fsS "$BASE/api/capabilities"
 
-# 指定一个或多个字幕区域，坐标顺序为 YMIN YMAX XMIN XMAX
-uv run python backend/main.py \
-  -i input.mp4 -o output.mp4 \
-  -c 900 1000 100 1800 \
-  --inpaint-mode sttn-det
-```
-
-CLI 默认是 `sttn-auto`，与 API 默认的检测驱动 `sttn` 不同。完整选项运行 `python backend/main.py --help`。
-
-## API 快速调用
-
-### 同步擦除
-
-上传本地视频并自动检测字幕区域：
-
-```bash
-curl --fail-with-body -sS http://127.0.0.1:6006/api/remove-subtitle \
-  -H 'X-Job-Id: example-sync-1' \
-  -F 'video=@input.mp4;type=video/mp4' \
-  -F 'payload={"options":{"mode":"sttn"}}' \
+curl --fail-with-body -sS "$BASE/api/remove-subtitle" \
+  -F 'video=@test/test.mp4;type=video/mp4' \
+  -F 'payload={"sub_area":[382,469,0,852],"options":{"mode":"sttn","ocr_preset":"fast"}}' \
   -o result.json
+curl -fSL "$(jq -er '.download_url' result.json)" -o cleaned.mp4
 ```
 
-同步请求会一直等待上传、排队和处理结束。客户端及反向代理超时必须覆盖整个处理时间。
-
-### 异步擦除
-
-长视频建议使用异步接口。任务持久登记后返回，调用方通过稳定的 job ID 查询：
+同步请求会等待排队和处理完成。长片建议使用异步接口，示例采用白色描边字幕的 Glyph 方案。
 
 ```bash
-curl --fail-with-body -sS http://127.0.0.1:6006/api/jobs/remove-subtitle \
-  -H 'X-Job-Id: example-async-1' \
+STORE=$(curl -fsS "$BASE/api/capabilities" | jq -er '.job_store_id')
+curl --fail-with-body -sS "$BASE/api/jobs/remove-subtitle" \
+  -H "X-Job-Store-Id: $STORE" \
+  -H 'X-Job-Id: episode-0001' \
   -F 'video=@input.mp4;type=video/mp4' \
-  -F 'payload={"options":{"mode":"propainter","mask_strategy":"glyph"}}'
-
-curl --fail-with-body -sS \
-  http://127.0.0.1:6006/api/jobs/example-async-1
+  -F 'payload={"options":{"mode":"sttn","mask_strategy":"glyph"}}'
+curl -fsS -H "X-Job-Store-Id: $STORE" "$BASE/api/jobs/episode-0001"
 ```
 
-成功响应中的 `download_url` 可直接用于下载。提交响应丢失时先查询原 job ID，不要换新 ID 盲目重试；完整幂等、恢复和过期规则见 [API 参考](docs/api.md)。
+状态为 `succeeded` 时将响应顶层的 `download_url` 相对路径拼到 `BASE` 后下载。保存 `job_store_id` 和任务 ID，连接中断后先查询同一 ID。超期清理后原 ID 可复用。空检测、重试和错误处理见 [API 契约](docs/api.md)。
 
-### 主要端点
+## 输出和部署
 
-| 端点 | 方法 | 用途 |
-|---|---|---|
-| `/health` | GET | 健康检查；别名 `/api/health` |
-| `/api/capabilities` | GET | 模型、OCR preset、功能开关和工作目录标识 |
-| `/api/status` | GET | 版本、运行代码、工作目录、磁盘和活跃任务 |
-| `/api/remove-subtitle` | POST | 同步擦除 |
-| `/api/jobs/remove-subtitle` | POST | 异步上传并登记擦除任务 |
-| `/api/jobs/{job_id}` | GET | 查询异步任务 |
-| `/api/detect-subtitle-area` | POST | 自动检测字幕区域 |
-| `/api/progress/{job_id}` | GET | 查询同步任务实时进度 |
-| `/download/{job_id}/{filename}` | GET | 下载结果 |
+- 实际修复的视频使用 H.264、原分辨率和固定帧率。保留第一条音轨的完整长度和音视频相对起点，AAC 直接复制，其他格式转 AAC。VFR 素材需检查音画同步。Glyph 无有效字形时复制原片并报告 `no_editable_glyphs`。
+- 推理服务建议用 NVIDIA CUDA。Glyph 在非 CUDA 设备使用 CPU。API 支持读取服务端路径和远程 URL，默认无认证，请限制访问来源，公网部署需配置鉴权、网络隔离和上传限制。
+- GPU 镜像构建和实例生命周期见 [Vast.ai 手册](docs/vast_ai_gpu_service_runbook_zh.md)。变更依赖、模型或系统环境后需要重建镜像。管理脚本的 `stop` 会销毁所有匹配项。
 
-## 常用配置
-
-`sub_area` 使用原始视频像素坐标 `[ymin, ymax, xmin, xmax]`，原点在左上角。未传时默认自动检测；显式传入的区域默认不扩边，可通过 `options.sub_area_margin` 调整。
-
-| 参数 | API 默认值 | 说明 |
-|---|---|---|
-| `mode` | `sttn` | `sttn` / `lama` / `propainter` / `lama_area` / `blur_cover` |
-| `mask_strategy` | `rectangle` | 默认矩形掩膜；`glyph` 仅支持 STTN/ProPainter |
-| `auto_detect_area` | `true` | 未传 `sub_area` 时先自动检测，失败或为空则全帧 OCR |
-| `subtitle_area_deviation_pixel` | `12` | 矩形掩膜 X 方向外扩像素 |
-| `subtitle_area_deviation_pixel_y` | `16` | 矩形掩膜 Y 方向外扩像素 |
-| `sttn_band_margin` | `80` | STTN 裁剪带上下文余量；传 `0` 使用环境变量 |
-| `sttn_input_width` / `height` | `0` | `0` 使用环境变量或 432×240；可选 864×240、864×480 |
-| `ocr_preset` | `default` | `default` / `fast` / `turbo` / `fuzzy` / `ultra` / `multiline` / `aggressive` |
-| `ocr_sample_step` | `0` | 自适应采样；`1` 为逐帧；Glyph 仅允许 `0/1/2` |
-| `bbox_min_inside_ratio` | Glyph `0.995`，其他 `1.0` | OCR 框在选区内的最小面积占比 |
-| `empty_detection_full_inpaint` | `false` | STTN 空 OCR 时是否整区重绘；默认返回 HTTP 422 |
-| `post_lama_refine` | `false` | STTN 后残字修边，可能抹平纹理 |
-| `auto_residual_cleanup` / `post_verify_blur` | `false` | 可选残字清理/复检模糊，不建议默认同时开启 |
-
-1080p 竖屏可对照尝试 `sttn_input_width=864`、`sttn_input_height=240`、`sttn_band_margin=80`；这只是单个短片的经验折中，不是全局默认，也不保证复杂纹理无重建痕迹。
-
-### Glyph 快速使用
-
-```json
-{
-  "sub_area": [900, 1050, 100, 1820],
-  "options": {
-    "mode": "propainter",
-    "mask_strategy": "glyph",
-    "ocr_sample_step": 1
-  }
-}
-```
-
-Glyph 面向白色、深色描边字幕。它会自动进行短字/窄行/双语/描边补检、短暂淡出和水平转场补齐，以及背景标题和特定静止片头片名保护；这些不是独立开关。彩色字幕、持续 OCR 漏检、复杂运动或长期半透明字幕仍可能失败。详见 [Glyph 处理流程](docs/glyph_pipeline.md)。
-
-## Docker 与 Vast.ai
+## 开发和验证
 
 ```bash
-docker build -f docker/Dockerfile.gpu \
-  -t liudunxu/video-subtitle-remover:vast-gpu .
-
-docker run --gpus all -p 6006:6006 \
-  liudunxu/video-subtitle-remover:vast-gpu
+uv run --no-sync python -m pytest tests/ -q
+uv run --no-sync vsr-api --help
+uv run --no-sync vsr-cli --help
 ```
 
-Vast.ai 使用统一管理脚本：
+标准回归无需加载预训练权重。比较效果时固定视频、选区、设备和模型，分开记录首次加载与多轮耗时中位数。用 `ffprobe -v error -show_streams cleaned.mp4` 对照分辨率、帧数、音轨起点和时长。检查首尾帧、描边、遮挡和背景闪烁，Glyph 还可以比较审计中的 `masks_sha256` 与 `jobs`。
 
-```bash
-export VAST_API_KEY='<your-key>'
-python scripts/vast_ai_manager.py status
-python scripts/vast_ai_manager.py start
-python scripts/vast_ai_manager.py logs <instance_id>
-python scripts/vast_ai_manager.py stop
-```
+## 来源与许可
 
-`stop` 会删除所有标签以 `video-subtitle-remover-api-` 开头的实例。镜像启动时会同步最新代码，代码更新通常只需推送并重启实例；依赖、系统环境或模型权重变化仍需重建镜像。操作前请阅读 [运维手册](docs/vast_ai_gpu_service_runbook_zh.md)。
+本项目基于 [YaoFANGUK/video-subtitle-remover](https://github.com/YaoFANGUK/video-subtitle-remover)，由 [liudunxu](https://github.com/liudunxu/video-subtitle-remover) 维护 HTTP API、CLI 和服务部署。保留上游作者及版权声明。
 
-## 开发
-
-```bash
-python -m pytest tests/ -q
-python api.py --help
-python backend/main.py --help
-```
-
-单元测试通过 mock 避免加载真实模型和执行 GPU 推理。修改接口、掩膜或任务生命周期时，应运行对应测试并同步更新文档；真实画质仍需用目标视频做端到端验证。
-
-主要目录：
-
-```text
-api.py                    HTTP API 与同步任务编排
-async_jobs.py             持久化异步队列和恢复
-backend/main.py           CLI 与传统处理链
-backend/inpaint/          STTN / LaMa / ProPainter / Glyph
-backend/tools/            OCR、视频 I/O、掩膜和训练工具
-docs/                     API、算法和运维文档
-scripts/vast_ai_manager.py Vast.ai 实例管理
-tests/                    无需真实模型推理的回归测试
-```
-
-## 限制
-
-- 输出按固定帧率（CFR）编码；可变帧率素材需先确认时间轴要求。
-- 字幕检测为空可能是 OCR 漏检或选区不正确，不等于视频一定没有字幕。
-- 自动补检只使用当前帧证据和受限的邻帧依据，不能保证所有字体、转场和背景都能恢复。
-- 模型修复可能留下模糊、接缝或闪烁；短片实验不能替代完整视频检查。
-
-## License
-
-[Apache-2.0](LICENSE)。项目基于上游 Video Subtitle Remover，当前分支专注 API 与服务化部署。
+项目根许可为 [Apache-2.0](LICENSE)。第三方代码、模型权重和打包的二进制文件需分别遵守其许可。参阅 [STTN](https://github.com/researchmm/STTN) 的 [MIT 许可](licenses/STTN.txt) 和 [ProPainter](https://github.com/sczhou/ProPainter) 的 [S-Lab License 1.0](licenses/ProPainter.txt)。**ProPainter 仅允许非商业使用和再分发，商业用途需联系权利方取得授权**，包括分发含该组件的镜像时也应核对许可。
