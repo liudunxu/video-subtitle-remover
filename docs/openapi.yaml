@@ -1,0 +1,537 @@
+openapi: 3.1.0
+info:
+  title: VSR 视频字幕擦除 API
+  version: vsr-removal-v1
+  description: |
+    本契约列出常用参数。高级参数、兼容限制与示例见仓库 docs/api.md。
+    POST 需提供正确的 Content-Length。JSON 请求体使用 UTF-8，最大 1 MiB。
+    multipart 的 video 是文件，payload 是包含 JSON 对象的文本字段。
+    ok 只表示 HTTP 请求是否成功。异步任务请按 done 停止轮询，按 status 判断结果。
+servers:
+  - url: http://127.0.0.1:6006
+
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      summary: 检查服务是否就绪
+      parameters:
+        - {$ref: '#/components/parameters/RequestId'}
+      responses:
+        '200':
+          description: 服务就绪
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/Runtime'}
+                  - type: object
+                    required: [status, ready]
+                    properties:
+                      status: {type: string, const: ok}
+                      ready: {type: boolean}
+  /api/capabilities:
+    get:
+      operationId: getCapabilities
+      summary: 查看可用模式和功能，获取工作目录标识
+      parameters:
+        - {$ref: '#/components/parameters/RequestId'}
+      responses:
+        '200':
+          description: 当前服务能力
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/Success'}
+                  - type: object
+                    required: [service, job_store_id, modes, ocr_presets, features, defaults]
+                    properties:
+                      service: {type: string, const: video_subtitle_remover_api}
+                      job_store_id: {type: string}
+                      modes: {type: array, items: {type: string}}
+                      ocr_presets: {type: array, items: {type: string}}
+                      defaults:
+                        type: object
+                        description: 常用请求默认值。保留自动调节时请省略参数，避免整体回填。
+                        required: [removal, detection, poll_interval_seconds]
+                        properties:
+                          removal: {$ref: '#/components/schemas/RemovalOptions'}
+                          detection: {$ref: '#/components/schemas/DetectionPayload/properties/detect_options'}
+                          poll_interval_seconds: {type: integer, minimum: 1, example: 2}
+                      features:
+                        type: object
+                        properties:
+                          async_jobs: {type: boolean}
+                          mask_strategies: {type: array, items: {type: string}}
+                          glyph_modes: {type: array, items: {type: string}}
+                          glyph_profile: {type: string}
+                      deprecated_route_aliases: {type: object}
+                      deprecated_route_usage: {type: object}
+  /api/status:
+    get:
+      operationId: getServiceStatus
+      summary: 查看运行版本、磁盘和活跃任务
+      parameters:
+        - {$ref: '#/components/parameters/RequestId'}
+      responses:
+        '200':
+          description: 服务运行状态
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/Runtime'}
+                  - type: object
+                    required: [uptime_seconds, work_dir, disk_free_gb, active_jobs]
+                    properties:
+                      uptime_seconds: {type: number}
+                      work_dir: {type: string}
+                      disk_free_gb: {type: [number, 'null']}
+                      active_jobs: {type: integer}
+  /api/remove-subtitle:
+    post:
+      operationId: removeSubtitle
+      summary: 同步擦除，等待处理完成
+      parameters:
+        - {$ref: '#/components/parameters/RequestId'}
+        - name: X-Job-Id
+          in: header
+          description: 用于查询进度。同步提交不保证幂等，每次请用新 ID。
+          schema: {$ref: '#/components/schemas/JobId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - {$ref: '#/components/schemas/VideoSource'}
+                - {$ref: '#/components/schemas/RemovalPayload'}
+          multipart/form-data:
+            schema:
+              type: object
+              required: [video]
+              properties:
+                video: {type: string, format: binary}
+                payload:
+                  type: string
+                  contentMediaType: application/json
+                  contentSchema: {$ref: '#/components/schemas/RemovalPayload'}
+                  example: '{"sub_area":[382,469,0,852],"options":{"mode":"sttn","mask_strategy":"glyph"}}'
+      responses:
+        '200':
+          description: 处理完成，download_url 为绝对地址
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RemovalResult'}
+        '400': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '411': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error', description: STTN 或 blur_cover 未检测到字幕且未启用兜底}
+        '499': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+  /api/jobs/remove-subtitle:
+    post:
+      operationId: submitRemovalJob
+      summary: 上传视频并持久登记异步擦除任务
+      description: 同一 ID 重试时，上传字节和请求参数须一致。断线后可先用原 ID 查询。
+      parameters:
+        - {$ref: '#/components/parameters/RequestId'}
+        - {$ref: '#/components/parameters/JobStoreId'}
+        - name: X-Job-Id
+          in: header
+          required: true
+          schema: {$ref: '#/components/schemas/JobId'}
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [video]
+              properties:
+                video: {type: string, format: binary}
+                payload:
+                  type: string
+                  contentMediaType: application/json
+                  contentSchema:
+                    allOf:
+                      - {$ref: '#/components/schemas/RemovalPayload'}
+                      - type: object
+                        properties:
+                          queue_deadline_at: {type: [number, 'null'], description: 排队截止时间，Unix 秒}
+                  example: '{"options":{"mode":"sttn","mask_strategy":"glyph"}}'
+      responses:
+        '202': {$ref: '#/components/responses/Submission', description: 新任务已登记}
+        '200': {$ref: '#/components/responses/Submission', description: 重复提交，返回已有任务}
+        '400': {$ref: '#/components/responses/Error'}
+        '408': {$ref: '#/components/responses/Error', description: 上传超时}
+        '409': {$ref: '#/components/responses/Error', description: 工作目录标识不匹配、任务冲突或排队截止时间无效}
+        '411': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '429':
+          description: 队列已满，error_code 为 QUEUE_FULL
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/RequestId'}
+            Retry-After: {required: true, description: 建议等待秒数, schema: {type: integer, minimum: 1}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HttpError'}
+        '500': {$ref: '#/components/responses/Error'}
+  /api/jobs/{job_id}:
+    get:
+      operationId: getRemovalJob
+      summary: 查询异步任务状态与结果
+      parameters:
+        - {$ref: '#/components/parameters/RequestId'}
+        - {$ref: '#/components/parameters/JobId'}
+        - {$ref: '#/components/parameters/JobStoreId'}
+      responses:
+        '200':
+          description: 任务存在，处理失败或结果未知时也返回 HTTP 200
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/RequestId'}
+            Retry-After: {$ref: '#/components/headers/RetryAfter'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Job'}
+        '400': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error', description: 任务不存在或已过期}
+        '409': {$ref: '#/components/responses/Error', description: 工作目录标识不匹配}
+  /api/detect-subtitle-area:
+    post:
+      operationId: detectSubtitleArea
+      summary: 只检测字幕区域
+      parameters:
+        - {$ref: '#/components/parameters/RequestId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - {$ref: '#/components/schemas/VideoSource'}
+                - {$ref: '#/components/schemas/DetectionPayload'}
+          multipart/form-data:
+            schema:
+              type: object
+              required: [video]
+              properties:
+                video: {type: string, format: binary}
+                payload:
+                  type: string
+                  contentMediaType: application/json
+                  contentSchema: {$ref: '#/components/schemas/DetectionPayload'}
+                  example: '{"detect_options":{"sample_count":12,"max_center_y_pct":95}}'
+      responses:
+        '200':
+          description: 未检测到区域时 area 和 sub_area 为 null，confidence 为 0
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DetectionResult'}
+        '400': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '411': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '499': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+  /api/progress/{job_id}:
+    get:
+      operationId: getSyncProgress
+      summary: 查询同步擦除进度
+      parameters:
+        - {$ref: '#/components/parameters/RequestId'}
+        - {$ref: '#/components/parameters/JobId'}
+      responses:
+        '200':
+          description: 尚未登记或进度已清理时 found 为 false
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/Progress'}
+                  - type: object
+                    required: [ok, request_id, found]
+                    properties:
+                      ok: {type: boolean, const: true}
+                      request_id: {type: string}
+                      found: {type: boolean}
+        '400': {$ref: '#/components/responses/Error'}
+  /download/{job_id}/{filename}:
+    get:
+      operationId: downloadArtifact
+      summary: 下载视频或 Glyph 审计文件
+      parameters:
+        - {$ref: '#/components/parameters/RequestId'}
+        - {$ref: '#/components/parameters/JobId'}
+        - {$ref: '#/components/parameters/JobStoreId'}
+        - name: filename
+          in: path
+          required: true
+          schema: {type: string, pattern: '^[A-Za-z0-9_-][A-Za-z0-9._-]{0,254}$'}
+      responses:
+        '200':
+          description: 原始附件，审计文件不加 API 响应字段
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/RequestId'}
+            Content-Disposition: {schema: {type: string}}
+          content:
+            video/mp4: {schema: {type: string, format: binary}}
+            video/*: {schema: {type: string, format: binary}}
+            application/octet-stream: {schema: {type: string, format: binary}}
+            application/json: {schema: {type: object}}
+        '400': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error', description: 工作目录标识不匹配}
+
+components:
+  parameters:
+    RequestId:
+      name: X-Request-ID
+      in: header
+      description: 响应原样回显，省略时由服务生成。
+      schema: {type: string}
+    JobId:
+      name: job_id
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/JobId'}
+    JobStoreId:
+      name: X-Job-Store-Id
+      in: header
+      description: 使用首次查询能力时保存的 job_store_id。不匹配返回 409 JOB_STORE_MISMATCH。
+      schema: {type: string}
+  headers:
+    RequestId: {required: true, schema: {type: string}}
+    RetryAfter:
+      description: 任务尚未结束时提供，表示下次查询前建议等待的秒数。
+      schema: {type: integer, minimum: 1}
+  responses:
+    Submission:
+      description: 新建或返回已有任务
+      headers:
+        X-Request-ID: {$ref: '#/components/headers/RequestId'}
+        Location: {required: true, description: 同正文 status_url, schema: {type: string, format: uri-reference}}
+        Retry-After: {$ref: '#/components/headers/RetryAfter'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Job'}
+    Error:
+      description: 请求失败，详见 error_code 和 error
+      headers:
+        X-Request-ID: {$ref: '#/components/headers/RequestId'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/HttpError'}
+  schemas:
+    JobId: {type: string, pattern: '^[A-Za-z0-9_-]{1,64}$'}
+    Success:
+      type: object
+      required: [ok, request_id, api_schema_version]
+      properties:
+        ok: {type: boolean, const: true}
+        request_id: {type: string}
+        api_schema_version: {type: string, const: vsr-removal-v1}
+    HttpError:
+      type: object
+      required: [ok, request_id, error_code, error]
+      properties:
+        ok: {type: boolean, const: false}
+        request_id: {type: string}
+        error_code: {type: string, examples: [INVALID_REQUEST, JOB_INPUT_CONFLICT, JOB_STORE_MISMATCH, QUEUE_FULL, SUBTITLE_DETECTION_FAILED]}
+        error: {type: string}
+        error_type: {type: string}
+        job_id: {$ref: '#/components/schemas/JobId'}
+    Runtime:
+      allOf:
+        - {$ref: '#/components/schemas/Success'}
+        - type: object
+          required: [service, version, runtime_source, runtime_commit_id, image_commit_id]
+          properties:
+            service: {type: string, const: video_subtitle_remover_api}
+            version: {type: string}
+            runtime_source: {type: string, enum: [git, image, unknown]}
+            runtime_commit_id: {type: [string, 'null']}
+            image_commit_id: {type: [string, 'null']}
+    VideoSource:
+      type: object
+      required: [video_url]
+      properties:
+        video_url: {type: string, description: HTTP(S) 或 file URL，或服务端可读路径, example: test/test.mp4}
+        filename: {type: string}
+    SubArea:
+      description: 原始像素坐标 [ymin, ymax, xmin, xmax]，每个最大值须大于对应最小值。
+      type: [array, 'null']
+      minItems: 4
+      maxItems: 4
+      items: {type: integer, minimum: 0}
+      example: [382, 469, 0, 852]
+    OcrPreset:
+      type: string
+      enum: [default, fast, turbo, fuzzy, ultra, multiline, aggressive]
+      default: default
+    DetectionPayload:
+      type: object
+      properties:
+        sub_area: {$ref: '#/components/schemas/SubArea'}
+        detect_options:
+          type: object
+          description: 下列默认值用于独立检测。擦除前自动定位和非 HPI 路径可调整采样等参数。
+          properties:
+            sample_count: {type: integer, minimum: 1, maximum: 160, default: 72}
+            min_center_y_pct: {type: integer, minimum: 0, maximum: 95, default: 50}
+            max_center_y_pct: {type: integer, minimum: 50, maximum: 100, default: 82}
+            padding_x: {type: integer, minimum: 0, maximum: 240, default: 16}
+            padding_y: {type: integer, minimum: 0, maximum: 240, default: 16}
+            early_stop_hit_frames: {type: integer, minimum: 0, maximum: 80, default: 0}
+            non_hpi_fast: {type: boolean, default: true}
+            ocr_preset: {$ref: '#/components/schemas/OcrPreset'}
+            bbox_min_inside_ratio: {type: number, minimum: 0, maximum: 1, default: 1}
+    RemovalPayload:
+      allOf:
+        - {$ref: '#/components/schemas/DetectionPayload'}
+        - type: object
+          properties:
+            options: {$ref: '#/components/schemas/RemovalOptions'}
+    RemovalOptions:
+      type: object
+      description: Glyph 仅支持 sttn 或 propainter，不接受显式矩形外扩、整区兜底或额外后处理。
+      properties:
+        mode: {type: string, enum: [sttn, lama, propainter, lama_area, blur_cover], default: sttn}
+        mask_strategy: {type: string, enum: [rectangle, glyph], default: rectangle}
+        auto_detect_area: {type: boolean, default: true}
+        sub_area_margin: {type: integer, minimum: 0, maximum: 400, default: 0}
+        ocr_preset: {$ref: '#/components/schemas/OcrPreset'}
+        ocr_sample_step: {type: integer, minimum: 0, maximum: 30, default: 0, description: 0 自适应。Glyph 仅允许 0、1、2。}
+        bbox_min_inside_ratio: {type: number, minimum: 0, maximum: 1, description: Glyph 默认 0.995，其他默认 1。}
+        glyph_ocr_max_side: {type: integer, minimum: 640, maximum: 1280, default: 640}
+        subtitle_area_deviation_pixel: {type: integer, minimum: 0, maximum: 180, default: 12}
+        subtitle_area_deviation_pixel_y: {type: integer, minimum: 0, maximum: 300, default: 16}
+        sttn_band_margin: {type: integer, minimum: 0, maximum: 400, default: 80}
+        sttn_skip_detection: {type: boolean, default: false}
+        empty_detection_full_inpaint: {type: boolean, default: false}
+        post_lama_refine: {type: boolean, default: false}
+        auto_residual_cleanup: {type: boolean, default: false}
+        post_verify_blur: {type: boolean, default: false}
+    Processing:
+      type: object
+      description: Glyph 审计摘要。同步 audit_url 为绝对地址，异步为相对路径。
+      required: [profile, audit_url]
+      properties:
+        profile: {type: string, const: glyph_v5}
+        device: {type: string}
+        frames: {type: integer}
+        ocr_frames: {type: integer}
+        ocr_max_side: {type: integer}
+        ocr_retry_count: {type: integer}
+        ocr_retry_updated_count: {type: integer}
+        active_mask_frames: {type: integer}
+        chunks: {type: integer}
+        masks_sha256: {type: string}
+        audit_url: {type: string, format: uri-reference}
+        skipped_reason: {type: string, example: no_editable_glyphs}
+    RemovalResult:
+      allOf:
+        - {$ref: '#/components/schemas/Success'}
+        - type: object
+          required: [job_id, filename, download_url, area, options, fallback_triggered, elapsed_seconds]
+          properties:
+            job_id: {$ref: '#/components/schemas/JobId'}
+            filename: {type: string}
+            url: {type: string, format: uri}
+            download_url: {type: string, format: uri}
+            area: {$ref: '#/components/schemas/SubArea'}
+            refine_area: {$ref: '#/components/schemas/SubArea'}
+            auto_detected_area: {type: boolean}
+            options: {$ref: '#/components/schemas/RemovalOptions'}
+            fallback_triggered: {type: boolean}
+            elapsed_seconds: {type: number}
+            processing: {$ref: '#/components/schemas/Processing'}
+    Progress:
+      type: object
+      required: [job_id, phase, percent, stage]
+      properties:
+        job_id: {$ref: '#/components/schemas/JobId'}
+        phase: {type: string}
+        percent: {type: number, minimum: 0, maximum: 100}
+        stage: {type: string}
+    Job:
+      allOf:
+        - {$ref: '#/components/schemas/Success'}
+        - {$ref: '#/components/schemas/Progress'}
+        - type: object
+          required: [job_store_id, status_url, status, done]
+          properties:
+            job_store_id: {type: string}
+            status_url: {type: string, format: uri-reference, example: /api/jobs/episode-0001}
+            status: {type: string, enum: [receiving, queued, running, succeeded, failed, unknown]}
+            done: {type: boolean, description: succeeded、failed、unknown 时为 true，停止轮询。}
+            download_url: {type: string, format: uri-reference, description: 成功后返回的相对路径}
+            fallback_triggered: {type: boolean}
+            processing: {$ref: '#/components/schemas/Processing'}
+            error:
+              type: object
+              required: [code]
+              properties:
+                code: {type: string, example: REMOVAL_FAILED}
+                type: {type: string}
+                http_status: {type: integer}
+    Area:
+      type: [object, 'null']
+      required: [x, y, width, height]
+      properties:
+        x: {type: integer}
+        y: {type: integer}
+        width: {type: integer}
+        height: {type: integer}
+    Boxes:
+      type: array
+      items:
+        allOf:
+          - {$ref: '#/components/schemas/Area'}
+          - type: object
+            required: [frame]
+            properties:
+              frame: {type: integer}
+    DetectionResult:
+      allOf:
+        - {$ref: '#/components/schemas/Success'}
+        - type: object
+          required: [job_id, filename, area, sub_area, confidence, elapsed_seconds]
+          properties:
+            job_id: {$ref: '#/components/schemas/JobId'}
+            filename: {type: string}
+            video_size:
+              type: object
+              properties:
+                width: {type: integer}
+                height: {type: integer}
+            frame_count: {type: integer}
+            fps: {type: number}
+            frames_sampled: {type: array, items: {type: integer}}
+            box_count: {type: integer}
+            boxes: {$ref: '#/components/schemas/Boxes'}
+            selected_boxes: {$ref: '#/components/schemas/Boxes'}
+            confidence: {type: number}
+            area: {$ref: '#/components/schemas/Area'}
+            raw_area: {$ref: '#/components/schemas/Area'}
+            sub_area: {$ref: '#/components/schemas/SubArea'}
+            raw_sub_area: {$ref: '#/components/schemas/SubArea'}
+            input_area: {$ref: '#/components/schemas/SubArea'}
+            detect_options: {type: object}
+            elapsed_seconds: {type: number}

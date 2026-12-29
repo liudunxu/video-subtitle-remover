@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 import mimetypes
 import multiprocessing
 import os
@@ -18,7 +19,10 @@ from urllib.parse import quote, unquote, urlparse
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
-from async_jobs import STATE_NAME, AsyncJobs, JobConflict, ResultUncertain, exception_frames, valid_state
+from async_jobs import (
+    DOWNLOAD_FILENAME, JOB_ID, STATE_NAME, AsyncJobs, JobConflict, RequestError,
+    ResultUncertain, exception_frames, valid_state,
+)
 
 
 # Mitigate Paddle CUDNN non-deterministic failures on repeated runs
@@ -50,6 +54,18 @@ JOB_TTL_SECONDS = 1800
 # 与 OmniVoice 对齐的 API 契约版本号，随 /health、/api/capabilities 与
 # 提交类响应返回，调用方可据此做兼容判断。
 API_SCHEMA_VERSION = "vsr-removal-v1"
+_POLL_INTERVAL_SECONDS = 2
+_HTTP_ERROR_CODES = {
+    400: "INVALID_REQUEST",
+    404: "NOT_FOUND",
+    408: "UPLOAD_TIMEOUT",
+    411: "LENGTH_REQUIRED",
+    413: "PAYLOAD_TOO_LARGE",
+    422: "SUBTITLE_DETECTION_FAILED",
+    499: "CLIENT_DISCONNECTED",
+    500: "INTERNAL_ERROR",
+    502: "VIDEO_FETCH_FAILED",
+}
 _SERVER_STARTED_AT = time.time()
 # 历史别名路由 →  canonical 路由。命中别名时响应带 Deprecation/Link 头
 # （对齐 OmniVoice），使用量计入 /api/capabilities。
@@ -60,9 +76,6 @@ _DEPRECATED_ROUTE_ALIASES = {
     "/detect-subtitle-area": "/api/detect-subtitle-area",
 }
 _DEPRECATED_ROUTE_USAGE: dict = {}
-# 调用方提供的 job_id 允许的安全字符集：仅字母数字/下划线/连字符，
-# 不含路径分隔符和点号，job 目录命名与 /download 校验共用，防路径穿越。
-_JOB_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 # 磁盘上 job 目录的保留时长：内存进度注册表有 TTL，磁盘目录原来没有，
 # 长期运行会把磁盘涨满。超时且不在活跃注册表内的目录由 janitor 删除。
 JOB_DIR_TTL_SECONDS = int(os.environ.get("VSR_API_JOB_TTL_SECONDS", str(6 * 3600)))
@@ -250,13 +263,6 @@ def _patch_numpy_compat():
             setattr(np, name, value)
 
 
-class RequestError(Exception):
-    def __init__(self, status, message):
-        super().__init__(message)
-        self.status = status
-        self.message = message
-
-
 def _json_bytes(payload):
     return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
 
@@ -283,7 +289,7 @@ def _safe_filename(name, default_name="input.mp4"):
 def _to_int(value, field_name):
     try:
         return int(round(float(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise RequestError(HTTPStatus.BAD_REQUEST, f"{field_name} must be a number")
 
 
@@ -309,7 +315,9 @@ def _bounded_float(value, field_name, default, minimum, maximum):
         return default
     try:
         number = float(value)
-    except (TypeError, ValueError):
+        if not math.isfinite(number):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
         raise RequestError(HTTPStatus.BAD_REQUEST, f"{field_name} must be a number")
     return max(minimum, min(maximum, number))
 
@@ -444,8 +452,8 @@ def _normalize_options(payload):
         # STTN_DET 模型输入尺寸（0 = 用 env/内置默认 432x240）。更大输入
         # （如 864x480）重绘更锐利、减少放大模糊，代价是推理更慢更耗显存；
         # 非法值（非 432/240 整数倍或超 864x480）回退默认并打 warning。
-        "sttn_input_width": _bounded_int(merged.get("sttn_input_width"), "sttn_input_width", 0, 0, 864),
-        "sttn_input_height": _bounded_int(merged.get("sttn_input_height"), "sttn_input_height", 0, 0, 480),
+        **{key: 0 if merged.get(key) in (None, "") else _to_int(merged[key], key)
+           for key in ("sttn_input_width", "sttn_input_height")},
         # STTN_DET crop 带高余量（0 = 用 env/默认 40px）。调大（如 120-160）
         # 可给模型更多周边纹理上下文，对大面积结构纹理的填充更自然，
         # 代价是 crop 更高、推理更慢。
@@ -610,17 +618,14 @@ def _expand_sub_area(area, width, height, margin):
     会把紧邻的水印/台标也当成字幕擦掉。
     """
     ymin, ymax, xmin, xmax = area
-    pad = max(0, int(margin))
-    ymin = min(max(0, ymin - pad), int(height))
-    ymax = min(max(0, ymax + pad), int(height))
-    xmin = min(max(0, xmin - pad), int(width))
-    xmax = min(max(0, xmax + pad), int(width))
-    if ymax <= ymin or xmax <= xmin:
+    if min(ymax, height) <= max(ymin, 0) or min(xmax, width) <= max(xmin, 0):
         raise RequestError(
             HTTPStatus.BAD_REQUEST,
             f"area {list(area)} does not intersect the {width}x{height} video frame",
         )
-    return [ymin, ymax, xmin, xmax]
+    pad = max(0, int(margin))
+    return [max(0, ymin - pad), min(height, ymax + pad),
+            max(0, xmin - pad), min(width, xmax + pad)]
 
 
 def _normalize_refine_area(payload):
@@ -840,9 +845,13 @@ def _read_payload(handler, job_dir=None):
     if content_type.startswith("multipart/form-data"):
         if job_dir is None:
             raise RequestError(HTTPStatus.INTERNAL_SERVER_ERROR, "job_dir is required for multipart uploads")
-        return _read_multipart(handler, job_dir)
-    payload = _read_json(handler)
-    payload.pop("_uploaded_video_path", None)
+        payload = _read_multipart(handler, job_dir)
+    else:
+        payload = _read_json(handler)
+        payload.pop("_uploaded_video_path", None)
+    for key in ("options", "detect_options"):
+        if payload.get(key) is not None and not isinstance(payload[key], dict):
+            raise RequestError(HTTPStatus.BAD_REQUEST, f"{key} must be a JSON object")
     return payload
 
 
@@ -3235,6 +3244,14 @@ def _runtime_version():
     return _RUNTIME_VERSION
 
 
+def _removal_parameters(payload):
+    area = _normalize_area(payload)
+    options = _normalize_options(payload)
+    refine_area = _normalize_refine_area(payload) if options.get("post_lama_refine") else None
+    detect_options = _normalize_detect_options(payload) if area is None and options["auto_detect_area"] else None
+    return area, options, refine_area, detect_options
+
+
 def _process_removal(payload, job_id, job_dir, started_at, request_id, make_download_url):
     """Execute the common synchronous/async removal path and return its result."""
     uploaded_video_path = payload.get("_uploaded_video_path")
@@ -3249,9 +3266,7 @@ def _process_removal(payload, job_id, job_dir, started_at, request_id, make_down
         source_path = None
 
     filename_hint = _safe_filename(str(payload.get("filename") or "input.mp4"))
-    area = _normalize_area(payload)
-    options = _normalize_options(payload)
-    refine_area = _normalize_refine_area(payload) if options.get("post_lama_refine") else None
+    area, options, refine_area, detect_options = _removal_parameters(payload)
     if source_path is None:
         source_path = _stage_video(video_url.strip(), job_dir, filename_hint)
 
@@ -3281,9 +3296,8 @@ def _process_removal(payload, job_id, job_dir, started_at, request_id, make_down
     # 复用 /api/detect-subtitle-area 的检测逻辑把擦除范围收窄到真实
     # 字幕带；识别失败或为空时退回全帧处理。
     auto_detected_area = False
-    if area is None and options.get("auto_detect_area", True):
+    if detect_options is not None:
         try:
-            detect_options = _normalize_detect_options(payload)
             # 擦除用途把横向 padding 放宽到 >=96px：自动识别的区域只是
             # 检测/修边的作用范围，宁宽勿窄——detect 默认的 16px 曾把
             # 字幕左右边缘的残字裁在区域外（宽区域在 STTN_DET 下几乎
@@ -3453,7 +3467,7 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
 
     def _handle_async_submit(self):
         job_id = str(self.headers.get("X-Job-Id", "") or "").strip()
-        if not _JOB_ID_RE.fullmatch(job_id):
+        if not JOB_ID.fullmatch(job_id):
             self.close_connection = True
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "X-Job-Id is required and must be valid"})
             return
@@ -3478,10 +3492,7 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
                 source = payload.get("_uploaded_video_path")
                 if not source or not Path(source).is_file() or not Path(source).resolve().is_relative_to(Path(incoming).resolve()):
                     raise RequestError(HTTPStatus.BAD_REQUEST, "uploaded video is required")
-                _normalize_area(payload)
-                options = _normalize_options(payload)
-                if options.get("post_lama_refine"):
-                    _normalize_refine_area(payload)
+                _removal_parameters(payload)
                 state, created = manager.accept(job_id, fresh, payload, source)
         except JobConflict as exc:
             self.close_connection = True
@@ -3505,8 +3516,16 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
             return
         # Once queued, even a client disconnect while receiving this response must
         # leave the durable state and input untouched.
-        self._send_json(HTTPStatus.ACCEPTED if created else HTTPStatus.OK,
-                        {**state, "api_schema_version": API_SCHEMA_VERSION})
+        self._send_job(HTTPStatus.ACCEPTED if created else HTTPStatus.OK, state, manager.store_id)
+
+    def _send_job(self, status, state, store_id):
+        self._send_json(status, {
+            **state,
+            "api_schema_version": API_SCHEMA_VERSION,
+            "job_store_id": store_id,
+            "status_url": "/api/jobs/" + state["job_id"],
+            "done": state["status"] in {"succeeded", "failed", "unknown"},
+        })
 
     def do_GET(self):
         self._request_id = self.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
@@ -3528,6 +3547,8 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
             )
             return
         if parsed.path == "/api/capabilities":
+            removal = _normalize_options({})
+            detection = _normalize_detect_options({})
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -3539,22 +3560,36 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
                     "ocr_presets": sorted(_OCR_PRESETS.keys()),
                     "deprecated_route_aliases": _DEPRECATED_ROUTE_ALIASES,
                     "deprecated_route_usage": dict(_DEPRECATED_ROUTE_USAGE),
+                    "defaults": {
+                        "removal": {key: removal[key] for key in (
+                            "mode", "mask_strategy", "auto_detect_area", "sub_area_margin",
+                            "ocr_preset", "ocr_sample_step", "sttn_skip_detection", "sttn_band_margin",
+                            "subtitle_area_deviation_pixel", "subtitle_area_deviation_pixel_y",
+                            "empty_detection_full_inpaint", "post_lama_refine",
+                            "auto_residual_cleanup", "post_verify_blur",
+                        )},
+                        "detection": {key: detection[key] for key in (
+                            "sample_count", "min_center_y_pct", "max_center_y_pct", "padding_x",
+                            "padding_y", "early_stop_hit_frames", "non_hpi_fast", "ocr_preset",
+                        )},
+                        "poll_interval_seconds": _POLL_INTERVAL_SECONDS,
+                    },
                     "features": {
                         "async_jobs": True,
                         "mask_strategies": ["rectangle", "glyph"],
-                        "mask_strategy_default": "rectangle",
+                        "mask_strategy_default": removal["mask_strategy"],
                         "glyph_profile": "glyph_v5",
-                        "glyph_ocr_max_side_default": 640,
+                        "glyph_ocr_max_side_default": removal["glyph_ocr_max_side"],
                         "glyph_ocr_max_side_range": [640, 1280],
                         "glyph_adaptive_ocr_retry": True,
                         "glyph_ocr_retry_max_side": 960,
                         "glyph_modes": ["sttn", "propainter"],
                         "multiline_auto_strategy": True,
                         "empty_detection_fallback": True,
-                        "post_lama_refine_default": False,
-                        "auto_detect_area_default": True,
+                        "post_lama_refine_default": removal["post_lama_refine"],
+                        "auto_detect_area_default": removal["auto_detect_area"],
                         "job_dir_ttl_seconds": JOB_DIR_TTL_SECONDS,
-                        "custom_job_id_pattern": "[A-Za-z0-9_-]{1,64}",
+                        "custom_job_id_pattern": JOB_ID.pattern,
                     },
                 },
             )
@@ -3605,7 +3640,7 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
             return
         if parsed.path.startswith("/api/jobs/"):
             job_id = parsed.path[len("/api/jobs/"):]
-            if not _JOB_ID_RE.fullmatch(job_id):
+            if not JOB_ID.fullmatch(job_id):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid job_id"})
                 return
             manager = _async_manager()
@@ -3613,15 +3648,15 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
                 return
             state = manager.public(job_id)
             if state is None:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "job_not_found"})
+                self._send_json(HTTPStatus.NOT_FOUND, {"error_code": "JOB_NOT_FOUND", "error": "job_not_found"})
             else:
-                self._send_json(HTTPStatus.OK, {**state, "api_schema_version": API_SCHEMA_VERSION})
+                self._send_job(HTTPStatus.OK, state, manager.store_id)
             return
         if parsed.path.startswith("/api/progress/"):
             _prune_active_jobs()
-            job_id = parsed.path[len("/api/progress/"):].strip("/")
-            if not job_id:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "job_id is required"})
+            job_id = parsed.path[len("/api/progress/"):]
+            if not JOB_ID.fullmatch(job_id):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid job_id"})
                 return
             entry = _get_job_progress(job_id)
             if entry is None:
@@ -3711,7 +3746,7 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
                         break
             except Exception:
                 provided_job_id = ""
-        if provided_job_id and not _JOB_ID_RE.fullmatch(provided_job_id):
+        if provided_job_id and not JOB_ID.fullmatch(provided_job_id):
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {"error": "invalid job_id: must match [A-Za-z0-9_-]{1,64}"},
@@ -3755,7 +3790,7 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
             return
         if not job_id and isinstance(payload, dict):
             provided_job_id = str(payload.get("progress_job_id") or "").strip()
-            if provided_job_id and not _JOB_ID_RE.fullmatch(provided_job_id):
+            if provided_job_id and not JOB_ID.fullmatch(provided_job_id):
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,
                     {"error": "invalid progress_job_id: must match [A-Za-z0-9_-]{1,64}"},
@@ -3861,9 +3896,13 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
             return
 
         job_id = parts[2]
-        filename = _safe_filename(parts[3])
-        if not _JOB_ID_RE.fullmatch(job_id):
+        # Generated suffixes can make the result longer than the sanitized input.
+        filename = unquote(parts[3])
+        if not JOB_ID.fullmatch(job_id):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid job_id"})
+            return
+        if not DOWNLOAD_FILENAME.fullmatch(filename):
+            self._send_json(HTTPStatus.NOT_FOUND, {"error_code": "FILE_NOT_FOUND", "error": "file_not_found"})
             return
 
         with _DOWNLOAD_LOCK:
@@ -3882,13 +3921,14 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
             if input_file is not None:
                 _DOWNLOAD_COUNTS[job_id] = _DOWNLOAD_COUNTS.get(job_id, 0) + 1
         if input_file is None:
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": "file_not_found"})
+            self._send_json(HTTPStatus.NOT_FOUND, {"error_code": "FILE_NOT_FOUND", "error": "file_not_found"})
             return
         try:
             with input_file:
                 content_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", content_type)
+                self.send_header("Cache-Control", "no-store")
                 request_id = getattr(self, "_request_id", None)
                 if request_id:
                     self.send_header("X-Request-ID", request_id)
@@ -3903,15 +3943,18 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
                     _DOWNLOAD_COUNTS.pop(job_id)
 
     def _send_json(self, status, payload):
-        # OmniVoice 风格信封：2xx 自动补 "ok": true，4xx/5xx 补 "ok": false
-        if isinstance(payload, dict) and "ok" not in payload:
-            payload = {"ok": int(status) < 400, **payload}
+        payload = {"ok": status < 400, **payload, "request_id": self._request_id}
+        if status >= 400:
+            payload.setdefault("error_code", _HTTP_ERROR_CODES.get(status, f"HTTP_{status}"))
         body = _json_bytes(payload)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        request_id = getattr(self, "_request_id", None)
-        if request_id:
-            self.send_header("X-Request-ID", request_id)
+        self.send_header("X-Request-ID", self._request_id)
+        self.send_header("Cache-Control", "no-store")
+        if self.command == "POST" and "status_url" in payload:
+            self.send_header("Location", payload["status_url"])
+        if payload.get("done") is False or status == HTTPStatus.TOO_MANY_REQUESTS:
+            self.send_header("Retry-After", str(_POLL_INTERVAL_SECONDS))
         # 历史别名路由：标 Deprecation + Link 指向 canonical（对齐 OmniVoice）
         try:
             req_path = urlparse(self.path).path

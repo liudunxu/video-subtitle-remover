@@ -21,7 +21,13 @@ from urllib.parse import unquote, urlsplit
 STATE_NAME = ".async-job.json"
 ACTIVE_STATUSES = {"receiving", "queued", "running", "unknown"}
 JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+DOWNLOAD_FILENAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,254}")
 STORE_ID = re.compile(r"[a-f0-9]{32}")
+PROCESSING_FIELDS = {
+    "profile", "device", "frames", "ocr_frames", "ocr_max_side", "ocr_retry_count",
+    "ocr_retry_updated_count", "active_mask_frames", "chunks", "masks_sha256",
+    "audit_url", "skipped_reason",
+}
 
 
 def exception_frames(exc):
@@ -33,6 +39,13 @@ def exception_frames(exc):
 
 def _log_exception(job_id, exc):
     print(f"ERROR async_job={job_id} error_type={type(exc).__name__} frames={exception_frames(exc)}", flush=True)
+
+
+class RequestError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
 
 
 class JobConflict(Exception):
@@ -101,14 +114,35 @@ def valid_deadline(value):
         return False
 
 
+def _valid_result(result, job_id, directory=None):
+    """Validate stored links on read and check the files before publishing."""
+    if not isinstance(result, dict) or not isinstance(result.get("fallback_triggered"), bool):
+        return False
+    urls = [result.get("download_url")]
+    if "processing" in result:
+        processing = result["processing"]
+        if not isinstance(processing, dict) or not processing.keys() <= PROCESSING_FIELDS:
+            return False
+        urls.append(processing.get("audit_url"))
+    prefix = "/download/" + job_id + "/"
+    for url in urls:
+        if not isinstance(url, str) or not url.startswith(prefix) or urlsplit(url).path != url:
+            return False
+        filename = unquote(url[len(prefix):])
+        if not DOWNLOAD_FILENAME.fullmatch(filename):
+            return False
+        if directory is not None:
+            path = directory / filename
+            if path.is_symlink() or not path.is_file():
+                return False
+    return True
+
+
 def valid_state(state, job_id):
     return not (not isinstance(state, dict) or state.get("job_id") != job_id
                 or not isinstance(state.get("status"), str)
                 or state.get("status") not in ACTIVE_STATUSES | {"succeeded", "failed"}
-                or (state.get("status") == "succeeded" and
-                    (not isinstance(state.get("result"), dict)
-                     or not isinstance(state["result"].get("download_url"), str)
-                     or not isinstance(state["result"].get("fallback_triggered"), bool)))
+                or (state.get("status") == "succeeded" and not _valid_result(state.get("result"), job_id))
                 or (state.get("status") in {"queued", "running"} and
                     (not isinstance(state.get("fingerprint"), str)
                      or not isinstance(state.get("payload"), dict)
@@ -333,6 +367,8 @@ class AsyncJobs:
                 body["percent"] = 100.0
                 body["download_url"] = state["result"]["download_url"]
                 body["fallback_triggered"] = state["result"]["fallback_triggered"]
+                if "processing" in state["result"]:
+                    body["processing"] = state["result"]["processing"]
             if state.get("error"):
                 body["error"] = state["error"]
             return body
@@ -393,23 +429,23 @@ class AsyncJobs:
                 return
             except Exception as exc:
                 _log_exception(job_id, exc)
+                error = {"code": "REMOVAL_FAILED", "type": type(exc).__name__}
+                if isinstance(exc, RequestError) and isinstance(exc.status, int) and 400 <= exc.status < 600:
+                    error["http_status"] = int(exc.status)
                 with self.lock:
-                    state.update(status="failed", error={"code": "REMOVAL_FAILED",
-                                                          "type": type(exc).__name__})
+                    state.update(status="failed", error=error)
                     self._write(job_id, state)
                 return
             try:
-                prefix = "/download/" + job_id + "/"
-                url = result.get("download_url")
-                parsed = urlsplit(url) if isinstance(url, str) else None
-                filename = unquote(parsed.path[len(prefix):]) if parsed and parsed.path.startswith(prefix) else ""
-                if (not parsed or parsed.scheme or parsed.netloc or parsed.query or parsed.fragment
-                        or not filename or Path(filename).name != filename
-                        or not (self._dir(job_id) / filename).is_file()):
+                published = {"download_url": result.get("download_url"),
+                             "fallback_triggered": bool(result.get("fallback_triggered"))}
+                if "processing" in result:
+                    published["processing"] = {key: value for key, value in result["processing"].items()
+                                               if key in PROCESSING_FIELDS}
+                if not _valid_result(published, job_id, self._dir(job_id)):
                     raise ValueError("invalid async output path")
                 with self.lock:
-                    state.update(status="succeeded", result={"download_url": url,
-                                                           "fallback_triggered": bool(result.get("fallback_triggered"))})
+                    state.update(status="succeeded", result=published)
                     self._write(job_id, state)
             except Exception as exc:
                 _log_exception(job_id, exc)

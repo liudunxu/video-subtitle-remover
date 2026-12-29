@@ -34,9 +34,13 @@ def wait_status(manager, job_id, expected, timeout=3):
 class AsyncJobsTest(unittest.TestCase):
     def test_empty_glyphs_complete_async_job_but_detector_errors_fail(self):
         with tempfile.TemporaryDirectory() as temp:
+            expected = {}
+
             def processor(payload, job_id, job_dir):
-                return api._process_removal(payload, job_id, job_dir, time.time(), job_id,
-                                            lambda job, filename: f'/download/{job}/{filename}')
+                result = api._process_removal(payload, job_id, job_dir, time.time(), job_id,
+                                              lambda job, filename: f'/download/{job}/{filename}')
+                expected.update(result["processing"])
+                return result
 
             manager = AsyncJobs(temp, processor, lambda _: None, threading.RLock())
             for job_id, detector_error in (('empty', False), ('detector_error', True)):
@@ -65,6 +69,13 @@ class AsyncJobsTest(unittest.TestCase):
                         self.assertEqual(output.read_bytes(), original)
                         audit = json.loads(output.with_suffix('.json').read_text())
                         self.assertEqual(audit['skipped_reason'], 'no_editable_glyphs')
+                        self.assertEqual(state['processing'], expected)
+                        self.assertEqual(state['processing']['skipped_reason'], 'no_editable_glyphs')
+                        self.assertEqual(state['processing']['active_mask_frames'], 0)
+                        self.assertEqual(state['processing']['audit_url'],
+                                         f'/download/{job_id}/source_glyph_propainter.json')
+                        self.assertEqual(set(manager._read(job_id)['result']),
+                                         {'download_url', 'fallback_triggered', 'processing'})
             manager.owner_file.close()
 
     def test_crash_during_reservation_never_publishes_a_partial_job(self):
@@ -177,6 +188,7 @@ manager.reserve("job")
             completed = wait_status(manager, "job1", "succeeded")
             self.assertEqual(completed["download_url"], "/download/job1/result.mp4")
             self.assertFalse(completed["fallback_triggered"])
+            self.assertNotIn("processing", completed)
 
     def test_simultaneous_first_receipts_have_only_one_owner(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -253,6 +265,53 @@ manager.reserve("job")
             manager.accept("invalid", True, {}, upload)
             state = wait_status(manager, "invalid", "unknown")
             self.assertEqual(state["error"]["code"], "RESULT_UNCERTAIN")
+
+    def test_request_error_preserves_status_without_message(self):
+        with tempfile.TemporaryDirectory() as temp:
+            def fail(*_):
+                raise api.RequestError(api.HTTPStatus.UNPROCESSABLE_ENTITY, "sensitive message")
+
+            manager = AsyncJobs(temp, fail, lambda _: None, threading.RLock())
+            upload = Path(temp) / "upload.mp4"
+            upload.write_bytes(b"video")
+            manager.reserve("empty")
+            manager.accept("empty", True, {}, upload)
+            state = wait_status(manager, "empty", "failed")
+            self.assertEqual(state["error"], {"code": "REMOVAL_FAILED", "type": "RequestError",
+                                              "http_status": 422})
+            self.assertNotIn("sensitive message", (manager.jobs / "empty" / STATE_NAME).read_text())
+
+    def test_processing_checks_audit_link_and_only_returns_summary_fields(self):
+        with tempfile.TemporaryDirectory() as temp:
+            def processor(payload, job_id, job_dir):
+                result = finished_processor(payload, job_id, job_dir)
+                (job_dir / "result.json").write_text("{}")
+                result["processing"] = {"audit_url": payload["link"], "extra": "private"}
+                return result
+
+            manager = AsyncJobs(temp, processor, lambda _: None, threading.RLock())
+            for job_id, link in (
+                    ("good", "/download/good/result.json"),
+                    ("external", "https://example.invalid/download/external/result.json"),
+                    ("other", "/download/good/result.json"),
+                    ("missing", "/download/missing/missing.json"),
+                    ("nested", "/download/nested/..%2Fgood%2Fresult.json")):
+                with self.subTest(job=job_id):
+                    upload = Path(temp) / "upload.mp4"
+                    upload.write_bytes(b"video")
+                    manager.reserve(job_id)
+                    manager.accept(job_id, True, {"link": link}, upload)
+                    if job_id == "good":
+                        state = wait_status(manager, job_id, "succeeded")
+                        self.assertEqual(state["processing"], {"audit_url": link})
+                    else:
+                        state = wait_status(manager, job_id, "unknown")
+                        self.assertEqual(state["error"]["code"], "RESULT_UNCERTAIN")
+                        self.assertNotIn("processing", state)
+            broken = manager._read("good")
+            broken["result"]["processing"]["audit_url"] = "/download/other/result.json"
+            manager._write("good", broken)
+            self.assertEqual(manager.public("good")["error"]["code"], "JOB_STATE_UNREADABLE")
 
     def test_failure_after_gpu_returns_is_uncertain(self):
         with tempfile.TemporaryDirectory() as temp:

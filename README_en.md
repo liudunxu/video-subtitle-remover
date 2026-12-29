@@ -82,6 +82,8 @@ curl --fail-with-body -sS "$BASE/api/remove-subtitle" \
 
 The example region fits the 852×480 sample. Adjust it for your footage or omit `sub_area` for automatic discovery. Synchronous requests wait for the processing lock and final output. **For long videos, use [asynchronous submission and download](docs/api.md#异步擦除).** Save the job ID and store ID to resume polling after a disconnect.
 
+For integration, try the [Python polling and download example](docs/api.md#python-异步调用) or import the [OpenAPI 3.1 definition](docs/openapi.yaml) into your API client.
+
 ## Output and deployment
 
 | Situation | Next step |

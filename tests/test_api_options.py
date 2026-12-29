@@ -68,6 +68,15 @@ class RemovalOptionsTest(unittest.TestCase):
         options = api._normalize_options({"options": previous})
         self.assertEqual({key: options[key] for key in previous}, previous)
 
+    def test_oversize_sttn_input_falls_back_instead_of_enabling_maximum_size(self):
+        from backend.tools.inpaint_tools import resolve_sttn_det_input_size
+
+        options = api._normalize_options({"sttn_input_width": 999, "sttn_input_height": 555})
+        self.assertEqual(resolve_sttn_det_input_size({
+            "VSR_STTN_INPUT_WIDTH": options["sttn_input_width"],
+            "VSR_STTN_INPUT_HEIGHT": options["sttn_input_height"],
+        }), (432, 240))
+
     def test_refinement_mode_still_opts_in(self):
         options = api._normalize_options({"options": {"mode": "sttn_then_lama"}})
         self.assertEqual(options["mode"], "sttn")
@@ -124,9 +133,11 @@ class SubAreaMarginTest(unittest.TestCase):
         )
 
     def test_area_outside_frame_is_rejected(self):
-        with self.assertRaises(api.RequestError) as ctx:
-            api._expand_sub_area((2000, 3000, 50, 300), 1920, 1080, 0)
-        self.assertEqual(ctx.exception.status, HTTPStatus.BAD_REQUEST)
+        for area, margin in [((2000, 3000, 50, 300), 0), ((1080, 1100, 50, 300), 16),
+                             ((10, 100, 1920, 1950), 32)]:
+            with self.subTest(area=area), self.assertRaises(api.RequestError) as ctx:
+                api._expand_sub_area(area, 1920, 1080, margin)
+            self.assertEqual(ctx.exception.status, HTTPStatus.BAD_REQUEST)
 
 
 class RemovalAreaRoutingTest(unittest.TestCase):

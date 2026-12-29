@@ -82,6 +82,8 @@ curl --fail-with-body -sS "$BASE/api/remove-subtitle" \
 
 `test/test.mp4` 是 852×480 的样片。换成自己的视频时请重新确定坐标，或省略 `sub_area`。同步请求会等待处理锁和封装完成。**长片建议使用[异步提交与下载](docs/api.md#异步擦除)**，断线后用原任务 ID 和工作目录标识查询。
 
+接入应用时可直接使用 [Python 轮询与下载示例](docs/api.md#python-异步调用)，或将 [OpenAPI 3.1 文件](docs/openapi.yaml) 导入 API 调试工具。
+
 ## 输出和部署
 
 | 遇到的情况 | 建议操作 |

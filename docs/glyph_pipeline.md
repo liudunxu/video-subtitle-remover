@@ -112,11 +112,11 @@ flowchart TD
 - ProPainter 根据背景亮度的同向变化识别闪场。当未掩膜区域亮度差中位数绝对值大于 6，至少 75% 有效像素同向变化大于 3，且有效背景至少占 20% 时分段。单帧段复制自身满足光流输入，只保留一帧输出。
 - 最终合成直接以 H.264 CRF 18、preset fast 编码。回灌音轨时复制视频流，不增加中间有损转码。输出为 CFR。
 
-没有有效掩膜时不运行模型或重编码，直接复制源文件，并在同步结果和审计中标记 `skipped_reason=no_editable_glyphs`。
+没有有效掩膜时不运行模型或重编码，直接复制源文件，并在同步、异步结果的 `processing` 和审计中标记 `skipped_reason=no_editable_glyphs`。
 
 ## 审计与排障
 
-同步 Glyph 请求会在输出旁写入同名 JSON，并通过 `processing.audit_url` 提供下载。假设同步响应保存为 `result.json`，可先看这几个字段。
+Glyph 请求会在输出旁写入同名 JSON，并通过 `processing.audit_url` 提供下载。同步返回绝对地址，[异步查询](api.md#查询与下载)返回相对路径，需拼接原服务地址并携带原 `X-Job-Store-Id`。假设同步响应保存为 `result.json`，可先看这几个字段。
 
 ```bash
 AUDIT=$(jq -er '.processing.audit_url' result.json) &&

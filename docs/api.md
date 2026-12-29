@@ -2,24 +2,55 @@
 
 [快速上手](../README.md) · [系统架构](architecture.md) · **HTTP API** · [Glyph 算法](glyph_pipeline.md) · [GPU 部署](vast_ai_gpu_service_runbook_zh.md)
 
-服务默认监听 `http://127.0.0.1:6006`。先选请求类型，再查[端点](#端点)、[擦除参数](#擦除-options)、[错误码](#输出与错误)或[环境变量](#环境变量)。
+服务默认监听 `http://127.0.0.1:6006`。可以将 [OpenAPI 3.1 文件](openapi.yaml) 导入 Apifox、Postman 或 Swagger Editor，修改服务地址后调试。文件覆盖 9 个规范端点和常用参数，完整说明见[擦除参数](#擦除-options)、[错误码](#输出与错误)和[环境变量](#环境变量)。
 
 | 目的 | 输入 | 成功时如何取结果 |
 |---|---|---|
 | [同步擦除](#同步擦除) | multipart 或 JSON | 等待 HTTP 200，直接访问 `download_url`。Glyph 还有 `processing.audit_url` |
-| [异步擦除](#异步擦除) | multipart 和 `X-Job-Id` | 新任务 HTTP 202。查询到 `succeeded` 后用服务地址拼接 `download_url` |
+| [异步擦除](#异步擦除) | multipart 和 `X-Job-Id` | 按 `Location` 轮询至 `done=true`，仅 `succeeded` 可下载。见 [Python 示例](#python-异步调用) |
 | [区域检测](#区域检测) | multipart 或 JSON | HTTP 200 返回 `sub_area` 或 `null`，不生成修复视频 |
 
 **`ok=true` 只表示这次 HTTP 请求成功。** 查询失败任务也可以返回 HTTP 200 和 `ok=true`，异步任务必须检查 `status`。服务默认无认证，请限制访问来源与可读目录。
 
+## 第一次调用
+
+按 [README](../README.md#http-api) 启动服务，在仓库根目录另开终端。以下命令用 [jq](https://jqlang.org/) 从响应读取成片地址，默认自动定位字幕并用 STTN 擦除。可将 `test/test.mp4` 换成自己的短片。
+
+```bash
+BASE=http://127.0.0.1:6006
+curl --fail-with-body -sS "$BASE/api/remove-subtitle" -F 'video=@test/test.mp4' -o result.json &&
+curl -fsS "$(jq -er '.download_url' result.json)" -o cleaned.mp4
+```
+
+若服务返回错误，查看 `result.json` 中的 `error_code`、`error` 和 `request_id`。处理大文件或预计会超过代理超时时间时，使用[异步擦除](#异步擦除)。
+
+### 默认行为
+
+**只传需要覆盖的参数。** 同步擦除只需上传视频。异步还需要 `X-Job-Id`，便于断线后查询。CPU、GPU 和批量大小由服务端根据硬件选择，调用方无需指定设备。
+
+| 场景 | 留空时的行为 | 何时覆盖 |
+|---|---|---|
+| 定位字幕 | 自动找字幕带，找不到时全帧 OCR | 已知字幕带时传 `sub_area`，默认不扩大手动选区 |
+| 修复 | STTN 按 OCR 框修复，水平外扩 12、垂直外扩 16 像素，裁剪带上下文 80 像素 | 白字深描边且希望少改背景时只传 `{"options":{"mask_strategy":"glyph"}}` |
+| OCR | 矩形路径 `ocr_sample_step=0` 按帧率采样 | 高频换字时设为 `1`，增加检测开销 |
+| 空检测 | 默认 STTN 擦除阶段返回 422，避免意外重绘整区 | 确认选区且允许整区修复后才开启兜底 |
+| 后处理 | 默认关闭修边、残字清理和复检模糊 | 发现残留再按需开启 |
+
+用 `curl -fsS "$BASE/api/capabilities" | jq .defaults` 查询当前服务。每个字段都可省略。
+
+- `removal` 是默认矩形擦除的常用设置。切换 Glyph 时不要带入矩形外扩参数。
+- `detection` 是独立区域检测的请求默认值。显式传入采样数等参数会影响自动调整，实际生效值见检测响应的 `detect_options`。
+- `poll_interval_seconds` 是建议轮询间隔，优先按每次响应的 `Retry-After` 等待。
+
 ## 通用约定
 
-- JSON 响应统一包含 `{"ok": true|false, ...}`。
+- API JSON 响应包含 `ok` 和 `request_id`。HTTP 错误另有稳定的 `error_code` 和供人阅读的 `error` 字符串。下载返回文件原文，包括审计 JSON。
 - `api_schema_version` 当前为 `vsr-removal-v1`，由健康、能力、状态、提交和检测响应提供。进度、下载及所有错误响应不保证包含该字段。
-- 请求可携带 `X-Request-ID`，响应头原样返回。未提供时由服务端生成。
+- `X-Request-ID` 标识一次 HTTP 调用，响应头原样返回，省略时由服务端生成。一个任务的多次请求可以有不同的请求 ID。响应带 `Cache-Control: no-store`。
 - 自定义 job ID 必须匹配 `[A-Za-z0-9_-]{1,64}`。同步请求可省略，异步请求必须通过 `X-Job-Id` 提供。
 - `sub_area` 为 `[ymin, ymax, xmin, xmax]`，使用原始视频像素坐标，原点在左上角。要求 `0 ≤ ymin < ymax`、`0 ≤ xmin < xmax`。建议 `ymax ≤ height`、`xmax ≤ width`。擦除接口探测到帧尺寸后会扩边并裁到帧内。
-- `multipart/form-data` 使用文件字段 `video` 和文本字段 `payload`。`payload` 内容是 JSON。文件路径由服务端根据上传内容生成，不能通过请求字段指定内部上传路径。
+- `multipart/form-data` 使用文件字段 `video` 和可选文本字段 `payload`。在调试工具中将 `video` 设为 File，`payload` 设为 Text 并填入 JSON 对象文本，例如 `{"options":{"mode":"sttn"}}`。让客户端生成含 boundary 的 Content-Type。内部上传路径由服务端生成。
+- `options` 和 `detect_options` 传 JSON 对象，避免二次序列化。错误的对象类型、非法坐标和无法解析的数值返回 400。自动定位的参数错误在处理前拒绝，实际检测失败或无结果时仍回退全帧 OCR。
 - POST 需要正确的 `Content-Length`。JSON 请求体使用 UTF-8，最大 1 MiB。长度为负、正文不完整或编码错误返回 400。
 - 同步擦除和区域检测的 JSON 请求可通过 `video_url` 提供 HTTP(S) URL、`file://` URL 或服务端本地路径。远端服务无法读取调用方电脑上的本地路径。
 
@@ -40,6 +71,8 @@
 旧路由 `/api/remove`、`/remove`、`/api/detect`、`/detect-subtitle-area` 暂保留，响应带 `Deprecation: true` 和指向规范路由的 `Link` 头。新客户端不要使用。
 
 `/health` 与 `/api/status` 中的 `runtime_commit_id`、`runtime_source`（`git`、`image` 或 `unknown`）和 `image_commit_id` 可用于核对实际运行代码。
+
+接口沿用 `vsr-removal-v1` 的字段和路由。轮询响应头参考 [Azure 异步请求模式](https://learn.microsoft.com/en-us/azure/architecture/patterns/async-request-reply)，完成标志与任务错误参考 [Google AIP-151](https://google.aip.dev/151)，错误码与请求标识参考 [AWS SDK 错误处理](https://boto3.amazonaws.com/v1/documentation/api/latest/guide/error-handling.html)。
 
 ## 异步擦除
 
@@ -71,29 +104,112 @@ sequenceDiagram
 
 ### 提交
 
-在仓库根目录执行，示例使用 [jq](https://jqlang.org/)。服务完整接收视频、校验参数并持久化后才返回 202。提交断线时，先用原 ID 查询。
+服务完整接收视频、校验参数并持久化后才返回 202。提交前保存 `BASE`、`STORE` 和 `JOB`，断线时先查询原 ID。下例选区适用于仓库样片，处理其他视频可删掉 `sub_area` 自动定位。
 
 ```bash
 BASE=http://127.0.0.1:6006
-JOB=episode-0001
-STORE=$(curl -fsS "$BASE/api/capabilities" | jq -er '.job_store_id') &&
-curl --fail-with-body -sS "$BASE/api/jobs/remove-subtitle" \
+JOB=$(python -c 'import uuid; print(uuid.uuid4().hex)')
+STORE=$(curl -fsS "$BASE/api/capabilities" | jq -er 'select(.features.async_jobs) | .job_store_id') &&
+echo "BASE=$BASE STORE=$STORE JOB=$JOB" &&
+curl --fail-with-body -sS -i "$BASE/api/jobs/remove-subtitle" \
   -H "X-Job-Store-Id: $STORE" \
   -H "X-Job-Id: $JOB" \
   -F 'video=@test/test.mp4;type=video/mp4' \
   -F 'payload={"sub_area":[382,469,0,852],"options":{"mode":"sttn","mask_strategy":"glyph"}}'
 ```
 
+首次提交响应示例（节选）。同一输入重复提交时 HTTP 200 也带 `Location`，直接读取返回的当前状态。
+
+```http
+HTTP/1.0 202 Accepted
+Location: /api/jobs/episode-0001
+Retry-After: 2
+X-Request-ID: 2267e968a79c
+Content-Type: application/json; charset=utf-8
+
+{
+  "ok": true,
+  "request_id": "2267e968a79c",
+  "api_schema_version": "vsr-removal-v1",
+  "job_id": "episode-0001",
+  "job_store_id": "1eb39abe77f7416789bf0e465ed5c643",
+  "status_url": "/api/jobs/episode-0001",
+  "status": "queued",
+  "done": false,
+  "percent": 0
+}
+```
+
 ### 查询与下载
 
-在同一终端运行。每次执行查询一次，处于 `receiving`、`queued` 或 `running` 时稍后再查。仅在成功后下载，异步响应不含同步接口的 `processing` 审计摘要。
+在同一终端运行下面的命令，每次查询一次。提交响应的 `Location` 和正文 `status_url` 都是 `/api/jobs/{job_id}`。查询和下载均使用原服务地址，携带原 `X-Job-Store-Id`。
+
+- `done=false` 时，按响应头 `Retry-After` 指定的秒数等待后再查询，目前为 2 秒。`percent` 仅供展示。
+- `done=true` 时停止轮询。只有 `status=succeeded` 才下载。遇到 `failed` 或 `unknown`，按[恢复表](#队列与恢复)处理。
+- Glyph 成功后检查 `processing.skipped_reason`。若值为 `no_editable_glyphs`，下载的是原片副本。使用相同的下载方式读取 `processing.audit_url`。旧任务可能没有 `processing`。
 
 ```bash
 curl --fail-with-body -sS -H "X-Job-Store-Id: $STORE" \
   "$BASE/api/jobs/$JOB" -o status.json &&
-jq '{status,phase,percent,stage,error,fallback_triggered}' status.json &&
+jq '{status,done,phase,percent,stage,error,fallback_triggered,processing}' status.json &&
 URL=$(jq -er 'select(.status == "succeeded") | .download_url' status.json) &&
 curl -fsS -H "X-Job-Store-Id: $STORE" "$BASE$URL" -o "$JOB.mp4"
+```
+
+### Python 异步调用
+
+下面的示例只依赖 `requests`，可保存为 Python 文件在仓库根目录执行。它会打印恢复查询所需的标识，最多轮询一小时，并分块下载。示例的 `requests` 文件上传会将视频读入内存，长片请用上面的 `curl -F` 流式上传。
+
+```python
+import json
+import time
+import uuid
+from pathlib import Path
+
+import requests
+
+base = "http://127.0.0.1:6006"
+job = uuid.uuid4().hex
+caps = requests.get(base + "/api/capabilities", timeout=10)
+caps.raise_for_status()
+service = caps.json()
+if not service["features"]["async_jobs"]:
+    raise RuntimeError("服务未启用异步任务")
+headers = {"X-Job-Store-Id": service["job_store_id"]}
+print(base, job, service["job_store_id"], flush=True)
+payload = {"options": {"mode": "sttn", "mask_strategy": "glyph"}}
+with open("test/test.mp4", "rb") as video:
+    response = requests.post(
+        base + "/api/jobs/remove-subtitle", headers={**headers, "X-Job-Id": job},
+        files={"video": video}, data={"payload": json.dumps(payload)}, timeout=(10, 3600),
+    )
+
+deadline = time.monotonic() + 3600
+while True:
+    if not response.ok:
+        print(response.status_code, response.headers.get("X-Request-ID"))
+        response.raise_for_status()
+    state = response.json()
+    print(state["status"], state["percent"])
+    if state["done"]:
+        break
+    delay = int(response.headers.get("Retry-After", "2"))
+    if time.monotonic() + delay >= deadline:
+        raise TimeoutError("停止轮询，服务端任务可能仍在执行。请用原 ID 查询")
+    time.sleep(delay)
+    response = requests.get(base + state["status_url"], headers=headers, timeout=15)
+
+if state["status"] != "succeeded":
+    raise RuntimeError((job, state["status"], state.get("error")))
+print(state.get("processing", {}))
+target = Path(job + ".mp4")
+with requests.get(base + state["download_url"], headers=headers, stream=True, timeout=60) as result:
+    result.raise_for_status()
+    with target.with_suffix(".part").open("xb") as out:
+        for chunk in result.iter_content(1024 * 1024):
+            out.write(chunk)
+    target.with_suffix(".part").rename(target)
+print(target)
 ```
 
 ### 幂等与工作目录标识
@@ -101,6 +217,7 @@ curl -fsS -H "X-Job-Store-Id: $STORE" "$BASE$URL" -o "$JOB.mp4"
 - 同一 ID 重复提交会核验上传字节和请求参数，文件名及内部上传路径不计入指纹。完全一致返回原任务（HTTP 200），内容不同返回 HTTP 409 `JOB_INPUT_CONFLICT`。
 - 同一 ID 正在接收时，并发重复提交返回 HTTP 409 `JOB_RECEIVING`。
 - 提交响应丢失时先查询原 ID。实例不可达、查询 404 或状态 `unknown` 都不能证明原任务从未执行。
+- 上传或校验失败可能已占用 ID。查询确认 `failed` 且 `error.code=RECEIVE_INTERRUPTED` 后，修正请求并使用新 ID。再次提交原 ID 可能得到 `409 JOB_STATE_UNKNOWN`。
 - 能力接口的 `job_store_id` 标识当前工作目录。提交、查询和下载可携带 `X-Job-Store-Id`。不匹配返回 HTTP 409 `JOB_STORE_MISMATCH`，避免实例地址复用后误认任务。
 - 同一 ID 被同步目录占用时返回 `JOB_ID_IN_USE`，无法确认原指纹时可能返回 `JOB_STATE_UNKNOWN`。任务状态仅保存在原工作目录。
 
@@ -111,11 +228,11 @@ curl -fsS -H "X-Job-Store-Id: $STORE" "$BASE$URL" -o "$JOB.mp4"
 | `receiving` | 已预留 ID，正在接收或校验 | `failed`，错误码 `RECEIVE_INTERRUPTED` |
 | `queued` | 输入已持久化，等待处理 | 未过期则重新排队，过期则 `failed` |
 | `running` | 正在处理 | `unknown`，错误码 `PROCESS_INTERRUPTED`，不重跑 |
-| `succeeded` | 可下载，顶层提供相对 `download_url` 和 `fallback_triggered` | 保留结果直至清理 |
+| `succeeded` | 可下载，顶层提供相对 `download_url` 和 `fallback_triggered`，Glyph 另有 `processing` | 保留结果直至清理 |
 | `failed` | 确定失败，检查 `error.code` | 保留错误直至清理 |
 | `unknown` | 无法确定是否已执行或已生成结果 | 不自动重跑，先核查输出和日志 |
 
-- 接收、排队和运行合计默认最多 16 个任务。超出 `VSR_ASYNC_MAX_PENDING` 时返回 HTTP 429 `QUEUE_FULL`，不创建新任务。
+- 接收、排队和运行合计默认最多 16 个任务。超出 `VSR_ASYNC_MAX_PENDING` 时返回 HTTP 429 `QUEUE_FULL`，不创建新任务。至少等待 `Retry-After` 秒，再用相同 ID 和内容重试，连续遇到 429 时增加间隔。
 - `payload.queue_deadline_at` 使用 Unix 秒，限制最晚启动时间。排队超期变为 `failed`，错误码 `QUEUE_EXPIRED`。已运行任务不受影响。
 - 异步上传总时限由 `VSR_ASYNC_RECEIVE_TIMEOUT_SECONDS` 控制，默认 3600 秒。超时返回 HTTP 408。
 - 状态文件损坏时按 `unknown` 处理，错误码 `JOB_STATE_UNREADABLE`。结果无法确认时可能返回 `RESULT_UNCERTAIN`。请先核实原任务，再决定是否使用新 ID。
@@ -187,7 +304,7 @@ curl --fail --location "$(jq -er '.download_url' result.json)" -o output.mp4
 }
 ```
 
-`options` 实际返回规范化后的完整配置。Glyph 还返回 `processing` 和 `processing.audit_url`。
+`options` 返回规范化后的配置，包含默认值和内部表示，例如请求中的 `post_verify_blur_max_ratio=85` 会回显为 `0.85`。重复提交请使用原请求，直接回传响应中的 `options` 可能改变数值或触发 Glyph 参数冲突。Glyph 还返回 `processing` 和绝对地址 `processing.audit_url`。
 
 ## 擦除 options
 
@@ -214,7 +331,9 @@ curl --fail --location "$(jq -er '.download_url' result.json)" -o output.mp4
 
 擦除前的自动定位会尽量覆盖片头、中段和片尾。总帧数已知、早停阈值至少为 2 且小于可用采样点数时，先在原有采样点里均匀选取与阈值相同数量的帧。命中不足时按时间顺序检查剩余采样点，达到阈值即停。此调整不增加采样上限。显式设 `early_stop_hit_frames=0` 可关闭早停。独立检测仍按时间顺序采样。
 
-擦除阶段的 `options.ocr_preset` 与找区域阶段的 `detect_options.ocr_preset` 分开设置。传统矩形路径的 `default` 沿用模型阈值。选择 `fast` 或 `turbo` 且已有单个选区、`bbox_min_inside_ratio>0` 时，OCR 只看选区上下各留 32 像素的全宽带，框映射回原图后仍按原窗口过滤。上下文不会扩大选区。裁剪可能影响小字和贴边文字，漏检时可切回 `default` 或尝试 `fuzzy`。
+擦除阶段的 `options.ocr_preset` 与找区域阶段的 `detect_options.ocr_preset` 可分开设置。省略 `detect_options` 时，定位阶段兼容读取 `options` 中的同名参数。若只希望调整擦除 OCR，显式传 `"detect_options": {}` 并把擦除参数放在 `options` 内。
+
+传统矩形路径的 `default` 沿用模型阈值。选择 `fast` 或 `turbo` 且已有单个选区、`bbox_min_inside_ratio>0` 时，OCR 只看选区上下各留 32 像素的全宽带，框映射回原图后仍按原窗口过滤。上下文不会扩大选区。裁剪可能影响小字和贴边文字，漏检时可切回 `default` 或尝试 `fuzzy`。
 
 传统 OCR 自适应采样步长为 2 帧，达到 30 fps 时为 3 帧，达到 60 fps 时为 4 帧。只将采样帧转换成图像，探测和擦除复用同一次检测结果。采样间隔过大会漏掉短字幕。PaddleOCR 构造参数根据版本映射，无法设置框阈值时按预测结果的 `dt_scores` 过滤。
 
@@ -226,7 +345,7 @@ curl --fail --location "$(jq -er '.download_url' result.json)" -o output.mp4
 |---|---|---|
 | `subtitle_area_deviation_pixel` | `12`，0–180 | 矩形掩膜的水平外扩像素数，独立于区域检测 padding |
 | `subtitle_area_deviation_pixel_y` | `16`，0–300 | 矩形掩膜 Y 外扩 |
-| `sttn_skip_detection` | `false` | 仅 `mode=sttn` 时跳过 OCR，整区 STTN_AUTO 重绘 |
+| `sttn_skip_detection` | `false` | 仅 `mode=sttn` 时跳过擦除阶段 OCR，整区 STTN_AUTO 重绘。省略选区仍会按 `auto_detect_area` 定位 |
 | `sttn_neighbor_stride` | `5`，1–30 | STTN 邻帧步长。ProPainter 不使用 |
 | `sttn_reference_length` | `20`，1–60 | 参考帧采样间隔，值越大参考帧越稀疏。Glyph 两模型共用 |
 | `sttn_max_load_num` | `120`，2–240 | 传统 STTN 的批次上限至少为步长与参考间隔的乘积。Glyph 不支持显式覆盖 |
@@ -267,10 +386,12 @@ Glyph 固定 432×240、80 帧窗口和 20 帧重叠。显式传旧矩形外扩�
 
 ## 区域检测
 
+仓库样片的字幕靠近底边。示例将候选文字中心的最大 Y 坐标放宽到画面高度的 95%。
+
 ```bash
 curl --fail-with-body -sS http://127.0.0.1:6006/api/detect-subtitle-area \
   -H 'Content-Type: application/json' \
-  -d '{"video_url":"test/test.mp4","detect_options":{"sample_count":72}}'
+  -d '{"video_url":"test/test.mp4","detect_options":{"sample_count":12,"max_center_y_pct":95}}'
 ```
 
 ### 检测参数 detect_options
@@ -278,7 +399,7 @@ curl --fail-with-body -sS http://127.0.0.1:6006/api/detect-subtitle-area \
 | 参数 | 默认值/范围 | 说明 |
 |---|---|---|
 | `sample_count` | `72`，1–160 | 采样上限。非 HPI 快速路径可能减少实际采样 |
-| `padding_x` / `padding_y` | `16` / `16`，0–240 | 检测结果的最终 X/Y padding |
+| `padding_x` / `padding_y` | `16` / `16`，0–240 | 检测区域 X/Y 外扩。另固定上下各扩 50 像素并裁到帧内，`padding_y=0` 时也生效 |
 | `raw_area_buffer_y` | `60`，0–120 | 原始区域上下缓冲 |
 | `min_center_y_pct` / `max_center_y_pct` | `50` / `82` | 候选文字中心 Y 范围 |
 | `preferred_center_y_pct` | `68` | 位置评分先验 |
@@ -309,29 +430,51 @@ curl --fail-with-body -sS http://127.0.0.1:6006/api/detect-subtitle-area \
 | `video_size` / `fps` | 源视频尺寸与帧率 |
 | `detect_options` / `frames_sampled` | 实际检测参数与采样帧 |
 
-没有检测到区域时仍可能返回 HTTP 200，此时 `area` / `sub_area` 为 `null`、`confidence=0`，调用方必须检查。
+没有检测到区域时仍可能返回 HTTP 200，此时 `area` / `sub_area` 为 `null`、`confidence=0`，调用方必须检查。如果 `boxes` 非空而 `selected_boxes` 为空，对照 `(y + height / 2) / video_size.height × 100` 与响应里的 `min_center_y_pct`、`max_center_y_pct`，确认文字中心落在允许范围内。
 
 ## 输出与错误
 
 实际修复的视频按源分辨率和帧率编码为 H.264 CFR。封装时用 `ffprobe` 读取源流起点，复制视频流并加入 faststart，保留第一条音轨全长和相对起点。AAC 直接复制，其他音频转为 AAC 320k，不使用 `-shortest`。转码可能引入 AAC 编码延迟。无音轨时保持无声。VFR 输入应核对时间轴。传统路径对部分容器时长与解码时长不一致的短尾差可冻结末帧补齐，明显不完整的输出会失败。
 
-`blur_cover_allow_passthrough=true` 的空检测回退和 Glyph 无有效字形时均复制源文件，保留原封装和编码。后一种情况在同步响应中标记 `processing.skipped_reason=no_editable_glyphs`。这可能是无字幕，也可能是漏检。
+`blur_cover_allow_passthrough=true` 的空检测回退和 Glyph 无有效字形时均复制源文件，保留原封装和编码。后一种情况在同步和异步结果中标记 `processing.skipped_reason=no_editable_glyphs`。这可能是无字幕，也可能是漏检。请使用服务返回的完整下载地址，保留文件名中的处理后缀。
 
-| HTTP | 常见原因 |
-|---|---|
-| 400 | 参数、坐标、job ID、Glyph 不兼容组合或异步请求格式错误 |
-| 404 | 路由、任务或下载文件不存在。任务也可能已过期清理 |
-| 408 | 异步上传超过接收总时限 |
-| 409 | job 幂等冲突、正在接收、ID 被占用或 store ID 不匹配 |
-| 411 | 缺少所需 Content-Length |
-| 413 | 请求体、上传或远程视频超过限制 |
-| 422 | STTN/blur_cover 检测为空且未允许兜底 |
-| 429 | 异步待处理容量已满 |
-| 499 | 上传过程中客户端断开 |
-| 500 | 服务或处理失败。同步擦除与检测返回通用错误、`error_type` 和 `job_id`，不回传异常详情或 traceback |
-| 502 | 视频 URL 下载失败 |
+### HTTP 请求失败
 
-错误码表描述 HTTP 请求本身。异步任务受理后遇到模型或封装错误，请查看[任务状态](#队列与恢复)中的 `error`。
+按 HTTP 状态码和 `error_code` 分支，展示 `error`，排障时保留 `request_id`。例如把 `options` 写成字符串时返回 HTTP 400。
+
+```json
+{"ok":false,"request_id":"sample-1","error_code":"INVALID_REQUEST","error":"options must be a JSON object"}
+```
+
+| HTTP | `error_code` | 建议操作 |
+|---|---|---|
+| 400 | `INVALID_REQUEST` | 按提示检查参数类型、坐标、任务 ID、Glyph 组合和请求格式 |
+| 404 | `NOT_FOUND`、`JOB_NOT_FOUND`、`FILE_NOT_FOUND` | 核对路由、原工作目录、任务保留时间和完整文件名 |
+| 408 | `UPLOAD_TIMEOUT` | 异步上传超时，先查询原 ID |
+| 409 | `JOB_RECEIVING`、`JOB_STATE_UNKNOWN` | 暂停提交，按原 ID 查询 |
+| 409 | `JOB_INPUT_CONFLICT`、`JOB_ID_IN_USE` | 检查是否修改过提交内容或复用了同步任务 ID |
+| 409 | `JOB_STORE_MISMATCH` | 找回原工作目录对应的服务，保留原标识 |
+| 409 | `QUEUE_DEADLINE_INVALID` | `queue_deadline_at` 应为有限的 Unix 秒数，检查原 ID 后再提交 |
+| 411 | `LENGTH_REQUIRED` | 提供正确的 Content-Length |
+| 413 | `PAYLOAD_TOO_LARGE` | 检查请求体、上传或远程视频大小上限 |
+| 422 | `SUBTITLE_DETECTION_FAILED` | STTN 或 blur_cover 未获得可用的字幕检测结果。检查选区和 OCR 配置 |
+| 429 | `QUEUE_FULL` | 该次未受理，按 `Retry-After` 退避重试 |
+| 499 | `CLIENT_DISCONNECTED` | 检查上传连接和超时 |
+| 500 | `INTERNAL_ERROR` | 保存请求 ID。异步提交先查原任务，避免重复执行 |
+| 502 | `VIDEO_FETCH_FAILED` | 检查视频 URL 在服务端是否可访问 |
+
+### 异步任务失败
+
+查询请求本身成功时，HTTP 200 仍可能返回下列结果（节选）。此时检查 `error.code`。`REMOVAL_FAILED` 表示处理失败，若服务能确定对应的 HTTP 错误，`error.http_status` 提供上表的状态码。其他情况见[队列与恢复](#队列与恢复)。
+
+```json
+{
+  "ok": true,
+  "done": true,
+  "status": "failed",
+  "error": {"code": "REMOVAL_FAILED", "type": "RequestError", "http_status": 422}
+}
+```
 
 ## 环境变量
 
