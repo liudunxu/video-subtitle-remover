@@ -9,6 +9,8 @@ from collections import deque
 import cv2
 import numpy as np
 
+from backend.tools.inpaint_tools import resize_mask_coverage
+
 def box_iou(a, b):
     x0,x1,y0,y1=a; u0,u1,v0,v1=b
     intersect=max(0,min(x1,u1)-max(x0,u0))*max(0,min(y1,v1)-max(y0,v0))
@@ -199,8 +201,7 @@ def _recover_clipped_symbols(frame, boxes, base, radius):
 
 def resize_model_mask(mask, size=(432, 240)):
     """Conservative coverage through resizing and the output interpolation edge."""
-    small = cv2.resize((mask > 0).astype(np.float32), size, interpolation=cv2.INTER_AREA)
-    return cv2.dilate((small > 0).astype(np.uint8)*255, np.ones((3, 3), np.uint8))
+    return cv2.dilate(resize_mask_coverage(mask, size), np.ones((3, 3), np.uint8))
 
 
 def recover_vertical_border(frame, boxes, existing):

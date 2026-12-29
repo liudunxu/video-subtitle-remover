@@ -177,6 +177,26 @@ class RemovalAreaRoutingTest(unittest.TestCase):
 
 
 class RemovalExecutionTest(unittest.TestCase):
+    def test_area_sampling_skips_seeks_for_adjacent_frames_and_stops_on_hits(self):
+        import cv2
+        import numpy as np
+
+        frame = np.zeros((100, 180, 3), np.uint8)
+        options = api._normalize_detect_options({"detect_options": {"sample_count": 4, "early_stop_hit_frames": 2}})
+        for count, expected in [(0, [1, 2]), (4, [1, 2]), (16, [2, 6])]:
+            with self.subTest(count=count), patch("cv2.VideoCapture") as capture, \
+                    patch("backend.tools.subtitle_detect.SubtitleDetect.detect_subtitle",
+                          return_value=[(32, 78, 19, 29), (82, 135, 19, 29)]):
+                cap = capture.return_value
+                cap.get.side_effect = [count, 25, 180, 100]
+                cap.read.return_value = (True, frame)
+                result = api._run_subtitle_area_detection("sample.mp4", None, options)
+                self.assertEqual(result["frames_sampled"], expected)
+                self.assertEqual([c.args for c in cap.set.call_args_list],
+                                 [(cv2.CAP_PROP_POS_FRAMES, i-1) for i in expected if count == 16])
+                capture.assert_called_once()
+                cap.release.assert_called_once()
+
     def test_sttn_skip_does_not_disable_lama_or_propainter_ocr_options(self):
         for mode in ("lama", "propainter"):
             options = api._normalize_options({"mode": mode, "sttn_skip_detection": True, "ocr_preset": "fast"})
@@ -253,6 +273,116 @@ class RemovalExecutionTest(unittest.TestCase):
             output = obj.video_writer.write.call_args.args[0]
             self.assertEqual(int(output[70, 100, 0]), 80 if fast else 123)
             np.testing.assert_array_equal(output[0, 0], image[0, 0])
+
+    def test_postprocess_masks_keep_glyphs_and_honor_zero_thresholds(self):
+        import cv2
+        import numpy as np
+
+        frame = np.full((36, 80, 3), 50, np.uint8)
+        expected = np.zeros(frame.shape[:2], np.uint8)
+        expected[8:12, 10:14] = expected[20:24, 42:46] = 255
+        frame[expected > 0] = 255
+        frame[5, 30] = 255
+        frame[16:22, 65] = 255
+        options = api._normalize_options({
+            "post_refine_diff_threshold": 0, "post_refine_dark_threshold": 0,
+            "post_refine_edge_threshold": 0, "post_refine_dilate": 1,
+            "residual_dark_nbhd_radius": 0, "residual_dark_vertical_strip_px": 0,
+        })
+        np.testing.assert_array_equal(api._residual_text_mask(frame, options), expected)
+        with patch("cv2.Canny") as canny:
+            trace = api._text_trace_mask(frame, frame, None, options)
+            canny.assert_not_called()
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        np.testing.assert_array_equal(trace, cv2.dilate(expected, kernel))
+
+    def test_verification_uses_samples_once_and_includes_last_decoded_frame(self):
+        from contextlib import nullcontext
+        import numpy as np
+
+        sample, render, write = Mock(), Mock(), Mock()
+        sample.get.side_effect = [25, 80, 36, 3]  # Metadata undercounts the five actual frames.
+        sample.grab.side_effect = [True] * 5 + [False]
+        frames = [np.zeros((36, 80, 3), np.uint8) for _ in range(5)]
+        frames[-1][12, 15] = 255
+        sample.retrieve.side_effect = [(True, frame) for frame in frames[::2]]
+        render.read.side_effect = [(True, frame) for frame in frames] + [(False, None)]
+        options = api._normalize_options({"post_verify_blur_sample_every": 2,
+                                          "post_verify_blur_boundary": 2, "post_verify_blur_kernel": 5})
+        with (
+            patch("cv2.VideoCapture", side_effect=[sample, render]),
+            patch("backend.tools.subtitle_detect.SubtitleDetect") as detector,
+            patch.object(api, "_postprocess_output", return_value=nullcontext(write)),
+        ):
+            detect = detector.return_value.detect_subtitle
+            detect.side_effect = [[], [], [(5, 25, 5, 20)], []]
+            result = api._run_post_verify_blur("test.mp4", None, options)
+        self.assertEqual(result, Path("test_verified_blur.mp4"))
+        self.assertEqual(sample.retrieve.call_count, 3)
+        sample.release.assert_called_once()
+        self.assertEqual(detect.call_count, 4)  # Only frame 4 needs another OCR call.
+        self.assertEqual([c.args[1] for c in write.call_args_list], [False] * 4 + [True])
+        self.assertLess(int(frames[-1][12, 15, 0]), 255)
+
+    def test_verification_samples_off_stride_tail_and_accepts_exact_ratio(self):
+        from contextlib import nullcontext
+        import numpy as np
+
+        for count, step, hits, limit in [(4, 2, 1, 25), (100, 1, 29, 29), (100, 1, 30, 29)]:
+            sample, render, write = Mock(), Mock(), Mock()
+            sample.get.side_effect = [25, 24, 16, count]
+            sample.grab.side_effect = [True] * count + [False]
+            frames = [np.zeros((16, 24, 3), np.uint8) for _ in range(count)]
+            for frame in frames[-hits:]:
+                frame[8, 10] = 255
+            sample.retrieve.side_effect = lambda: (True, frames[sample.grab.call_count - 1])
+            render.read.side_effect = [(True, frame) for frame in frames] + [(False, None)]
+            options = api._normalize_options({"post_verify_blur_sample_every": step, "post_verify_blur_boundary": 0,
+                                              "post_verify_blur_max_ratio": limit, "post_verify_blur_kernel": 5})
+            with (
+                self.subTest(count=count, hits=hits),
+                patch("cv2.VideoCapture", side_effect=[sample, render]),
+                patch("backend.tools.subtitle_detect.SubtitleDetect") as detector,
+                patch.object(api, "_postprocess_output", return_value=nullcontext(write)),
+            ):
+                detect = detector.return_value.detect_subtitle
+                detect.side_effect = lambda crop: [(5, 18, 4, 12)] if crop[8, 10, 0] else []
+                result = api._run_post_verify_blur("test.mp4", None, options)
+                self.assertEqual(detect.call_count, 3 if step == 2 else count)
+                if 100 * hits > limit * count:
+                    self.assertEqual(result, Path("test.mp4"))
+                    render.read.assert_not_called()
+                else:
+                    self.assertEqual(result, Path("test_verified_blur.mp4"))
+                    self.assertEqual([c.args[1] for c in write.call_args_list], [False] * (count - hits) + [True] * hits)
+
+    def test_zero_verification_limit_skips_sampling(self):
+        with patch("cv2.VideoCapture") as capture:
+            cap = capture.return_value
+            cap.get.side_effect = [25, 80, 36, 4]
+            options = api._normalize_options({"post_verify_blur_max_ratio": 0})
+            self.assertEqual(api._run_post_verify_blur("test.mp4", None, options), Path("test.mp4"))
+            cap.grab.assert_not_called()
+            cap.release.assert_called_once()
+
+    def test_residual_cleanup_does_not_rescan_after_final_pass(self):
+        from contextlib import nullcontext
+        import numpy as np
+
+        frame = np.zeros((40, 80, 3), np.uint8)
+        frame[15:20, 20:30] = 255
+        options = api._normalize_options({"residual_max_passes": 1, "residual_dilate_iters": 0})
+        with (
+            patch("cv2.VideoCapture") as capture,
+            patch.object(api, "_postprocess_output", return_value=nullcontext(Mock())),
+            patch.object(api, "_residual_text_mask", wraps=api._residual_text_mask) as mask,
+        ):
+            capture.return_value.get.side_effect = [80, 40, 25, 1]
+            capture.return_value.read.side_effect = [(True, frame), (False, None)]
+            result = api._run_residual_cleanup("in.mp4", "out.mp4", None, options)
+            self.assertEqual(result, Path("out.mp4"))
+            mask.assert_called_once()
+            self.assertFalse(frame.any())
 
     def test_postprocess_skips_no_op_and_replays_prefix_only_once(self):
         source, output = Path('source.mp4'), Path('result.mp4')

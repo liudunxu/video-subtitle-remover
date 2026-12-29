@@ -13,6 +13,7 @@ paddleocr==3.4.0
 # subtitle-detection endpoint.
 matplotlib<3.8
 Pillow
+psutil
 scipy
 requests
 python-multipart==0.0.20

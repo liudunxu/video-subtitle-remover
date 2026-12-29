@@ -36,19 +36,23 @@ class RAFT_bi(nn.Module):
         self.l1_criterion = nn.L1Loss()
         self.eval()
 
+    @torch.no_grad()
     def forward(self, gt_local_frames, iters=20):
         b, l_t, c, h, w = gt_local_frames.size()
-        # print(gt_local_frames.shape)
+        raft = self.fix_raft
+        if b == 1 and not self.training:
+            # In eval mode each frame has the same features in both directions.
+            frames = gt_local_frames[0].contiguous()
+            features = raft.fnet(frames)
+            context = raft.cnet(frames)
+            _, gt_flows_forward = raft.estimate_flow(frames[:-1], features[:-1], features[1:], context[:-1], iters)
+            _, gt_flows_backward = raft.estimate_flow(frames[1:], features[1:], features[:-1], context[1:], iters)
+        else:
+            gtlf_1 = gt_local_frames[:, :-1].reshape(-1, c, h, w)
+            gtlf_2 = gt_local_frames[:, 1:].reshape(-1, c, h, w)
+            _, gt_flows_forward = raft(gtlf_1, gtlf_2, iters=iters, test_mode=True)
+            _, gt_flows_backward = raft(gtlf_2, gtlf_1, iters=iters, test_mode=True)
 
-        with torch.no_grad():
-            gtlf_1 = gt_local_frames[:, :-1, :, :, :].reshape(-1, c, h, w)
-            gtlf_2 = gt_local_frames[:, 1:, :, :, :].reshape(-1, c, h, w)
-            # print(gtlf_1.shape)
-
-            _, gt_flows_forward = self.fix_raft(gtlf_1, gtlf_2, iters=iters, test_mode=True)
-            _, gt_flows_backward = self.fix_raft(gtlf_2, gtlf_1, iters=iters, test_mode=True)
-
-        
         gt_flows_forward = gt_flows_forward.view(b, l_t-1, 2, h, w)
         gt_flows_backward = gt_flows_backward.view(b, l_t-1, 2, h, w)
 

@@ -458,9 +458,8 @@ def _make_model(mode, options):
     accelerator = HardwareAccelerator.instance()
     accelerator.set_enabled(config.hardwareAcceleration.value)
     device = accelerator.device
-    # The validated local run used CPU. MPS/DirectML support is not established
-    # for this joint profile (MPS previously stalled on the larger experiment).
-    if device.type != 'cuda':
+    # ProPainter uses deformable convolution; only STTN runs on Apple MPS.
+    if device.type != 'cuda' and not (mode == 'sttn' and device.type == 'mps'):
         device = torch.device('cpu')
     mc = ModelConfig()
     if mode == 'sttn':
@@ -538,15 +537,16 @@ def _infer(video_path, masks, jobs, band_y, options, folder, progress, local_fra
                 predictions = model.inpaint(frames, small_masks, extra_reference_indices=[reference])
             if len(predictions) != job['stop']-job['start'] or any(p is None for p in predictions):
                 raise RuntimeError('Model returned incomplete predictions')
-            predictions = np.stack(predictions)
-            if not np.isfinite(predictions).all():
-                raise RuntimeError('Model returned non-finite predictions')
-            predictions = predictions.astype(np.uint8, copy=False)
-            if options['mode'] == 'sttn':
-                predictions = predictions[:, :, :, ::-1].copy()  # STTN returns RGB.
-            if predictions.shape[1:] != (240, 432, 3):
-                raise RuntimeError('Unexpected model output geometry')
-            np.save(folder/f'job{number:05}.npy', predictions)
+            # Avoid promoting the entire window to float32 for a few blended frames.
+            bgr = np.empty((len(predictions), 240, 432, 3), np.uint8)
+            for i, image in enumerate(predictions):
+                if image.shape != bgr.shape[1:]:
+                    raise RuntimeError('Unexpected model output geometry')
+                if image.dtype != np.uint8 and not np.isfinite(image).all():
+                    raise RuntimeError('Model returned non-finite predictions')
+                bgr[i] = image[:, :, ::-1] if options['mode'] == 'sttn' else image
+            np.save(folder/f'job{number:05}.npy', bgr)
+            del predictions, bgr
             records.append(dict(**job, input_sha256=frame_hash, mask_sha256=mask_hash,
                                 clean_reference_frame=None if reference is None else job['start']+reference,
                                 reference_candidates=reference_audit,
@@ -579,20 +579,25 @@ def _render(video_path, masks, jobs, band_y, folder, silent, fps, size, progress
             if np.any(masks[i]):
                 if not by_frame[i]:
                     raise RuntimeError(f'No model window covers active frame {i}')
-                numerator = np.zeros((240, 432, 3), np.float32)
-                denominator = 0.
                 crops = {tuple(j['crop_y']) for j in by_frame[i]}
                 if len(crops) != 1:
                     raise RuntimeError('Overlapping windows have different crops')
                 y0, y1 = next(iter(crops))
-                for job in by_frame[i]:
-                    key = job['id']
+                for key in live:
                     if key not in predictions:
-                        predictions[key] = np.load(folder/f'job{key:05}.npy')
-                    weight = overlap_weight(i, job)
-                    numerator += predictions[key][i-job['start']]*weight
-                    denominator += weight
-                source[y0:y1] = blend_prediction(source[y0:y1], numerator/denominator,
+                        predictions[key] = np.load(folder/f'job{key:05}.npy', mmap_mode='r')
+                if len(by_frame[i]) == 1:
+                    job = by_frame[i][0]
+                    prediction = predictions[job['id']][i-job['start']].astype(np.float32)
+                else:
+                    prediction = np.zeros((240, 432, 3), np.float32)
+                    denominator = 0.
+                    for job in by_frame[i]:
+                        weight = overlap_weight(i, job)
+                        prediction += predictions[job['id']][i-job['start']] * weight
+                        denominator += weight
+                    prediction /= denominator
+                source[y0:y1] = blend_prediction(source[y0:y1], prediction,
                                                  masks[i, y0-band_y:y1-band_y])
                 active_count += 1
             writer.write(source)
@@ -667,6 +672,9 @@ def run_glyph_removal(video_path, area, options, detector, progress, mux_audio, 
                 stabilize_masks(raw, shots, masks, recover=border)
             finally:
                 frames.close()
+        # Only the stabilized plane is needed for the remaining passes and inference.
+        raw._mmap.close()
+        (folder/'raw.bin').unlink()
         outline_retries = _supplement_outline_rows(video_path, masks, detector, area, band,
                                                    overlap_frames, progress)
         ocr_frames += outline_retries['ocr_calls']
@@ -692,6 +700,9 @@ def run_glyph_removal(video_path, area, options, detector, progress, mux_audio, 
         opening_title_guard = protect_opening_title(video_path, masks, boxes, shots, area, band, height, fps,
             retry_detector if retry_detector is not None else detector, protected_recovery, _read_frames, progress)
         ocr_frames += opening_title_guard['ocr_calls']
+        detector.release_model()
+        if retry_detector is not None:
+            retry_detector.release_model()
         jobs = build_windows(masks, shots, band[0], options['sttn_band_margin'])
         progress('mask', 45, f'ready chunks={len(jobs)}')
         if jobs:

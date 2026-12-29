@@ -11,7 +11,8 @@ import torch
 from backend.inpaint.video.model.modules.flow_comp_raft import RAFT_bi
 from backend.inpaint.video.model.recurrent_flow_completion import RecurrentFlowCompleteNet
 from backend.inpaint.video.model.propainter import InpaintGenerator
-from backend.inpaint.video.core.utils import to_tensors
+from backend.inpaint.utils.sttn_utils import frames_to_tensor
+from backend.tools.hardware_accelerator import memory_limited_batch
 from backend.tools.inpaint_tools import get_inpaint_area_by_mask
 
 
@@ -149,7 +150,7 @@ class PropainterInpaint:
 
     def init_inpaint_model(self):
         # set up ProPainter model
-        model = InpaintGenerator(model_path=os.path.join(self.model_dir, 'ProPainter.pth'))
+        model = InpaintGenerator(init_weights=False, model_path=os.path.join(self.model_dir, 'ProPainter.pth'))
         if self.use_half:
             model = model.half()
         model = model.to(self.device).eval()
@@ -157,19 +158,21 @@ class PropainterInpaint:
 
     @torch.inference_mode()
     def inpaint(self, frames, mask):
-        if isinstance(frames[0], np.ndarray):
-            frames = [Image.fromarray(cv2.cvtColor(f, cv2.COLOR_BGR2RGB)) for f in frames]
-        size = frames[0].size
-        frames_len = len(frames)
-        _, masks_dilated = read_mask(mask, frames_len, size, self.mask_dilation, self.mask_dilation)
-        w, h = size
-        ori_frames = [np.asarray(f) for f in frames]
-        binary_masks = [np.asarray(m)[:, :, None] > 127 for m in masks_dilated]
-        frames = to_tensors()(frames).unsqueeze(0) * 2 - 1
-        masks_dilated = to_tensors()(masks_dilated).unsqueeze(0)
-        frames = frames.to(self.device)
-        masks_dilated = masks_dilated.to(self.device)
-        video_length = frames.size(1)
+        if not isinstance(frames[0], np.ndarray):
+            frames = [np.asarray(f)[:, :, ::-1] for f in frames]
+        h, w = frames[0].shape[:2]
+        video_length = len(frames)
+        masks = read_mask(mask, video_length, (w, h), self.mask_dilation, self.mask_dilation)[1]
+        binary_masks = np.stack(masks) > 127
+        del masks
+        if binary_masks.shape != (video_length, h, w):
+            raise ValueError('Expected one matching mask per video frame')
+        active = binary_masks.any(axis=(1, 2))
+        if not active.any():
+            return [frame.copy() for frame in frames]
+        ori_frames = frames
+        frames = frames_to_tensor(frames, self.device).unsqueeze(0)
+        masks_dilated = torch.from_numpy(binary_masks).to(self.device).float()[None, :, None]
         with torch.no_grad():
             # ---- compute flow ----
             if frames.size(-1) <= 640:
@@ -181,20 +184,16 @@ class PropainterInpaint:
             else:
                 short_clip_len = 2
 
-            # use fp32 for RAFT
-            if frames.size(1) > short_clip_len:
-                gt_flows_f_list, gt_flows_b_list = [], []
-                for f in range(0, video_length, short_clip_len):
-                    end_f = min(video_length, f + short_clip_len)
-                    if f == 0:
-                        flows_f, flows_b = self.fix_raft(frames[:, f:end_f], iters=self.raft_iter)
-                    else:
-                        flows_f, flows_b = self.fix_raft(frames[:, f - 1:end_f], iters=self.raft_iter)
-                    gt_flows_f_list.append(flows_f)
-                    gt_flows_b_list.append(flows_b)
-                gt_flows_f = torch.cat(gt_flows_f_list, dim=1)
-                gt_flows_b = torch.cat(gt_flows_b_list, dim=1)
-                gt_flows_bi = (gt_flows_f, gt_flows_b)
+            # FP32 RAFT builds an all-pairs correlation volume on the 1/8 grid.
+            pair_bytes = 8 * ((h // 8) * (w // 8)) ** 2 + 512 * h * w
+            pairs = memory_limited_batch(self.device, short_clip_len, pair_bytes)
+            if video_length - 1 > pairs:
+                shape = (1, video_length - 1, 2, h, w)
+                gt_flows_bi = (frames.new_empty(shape), frames.new_empty(shape))
+                for start in range(0, video_length - 1, pairs):
+                    stop = min(video_length - 1, start + pairs)
+                    gt_flows_bi[0][:, start:stop], gt_flows_bi[1][:, start:stop] = self.fix_raft(
+                        frames[:, start:stop+1], iters=self.raft_iter)
             else:
                 gt_flows_bi = self.fix_raft(frames, iters=self.raft_iter)
 
@@ -224,15 +223,16 @@ class PropainterInpaint:
                     pred_flows_f.append(pred_flows_bi_sub[0][:, pad_len_s:e_f - s_f - pad_len_e])
                     pred_flows_b.append(pred_flows_bi_sub[1][:, pad_len_s:e_f - s_f - pad_len_e])
 
-                pred_flows_f = torch.cat(pred_flows_f, dim=1)
-                pred_flows_b = torch.cat(pred_flows_b, dim=1)
-                pred_flows_bi = (pred_flows_f, pred_flows_b)
+                pred_flows_bi = (torch.cat(pred_flows_f, dim=1), torch.cat(pred_flows_b, dim=1))
+                del pred_flows_f, pred_flows_b, pred_flows_bi_sub
             else:
                 pred_flows_bi, _ = self.fix_flow_complete.forward_bidirect_flow(gt_flows_bi, flow_masks)
                 pred_flows_bi = self.fix_flow_complete.combine_flow(gt_flows_bi, pred_flows_bi, flow_masks)
+            del gt_flows_bi
 
             # ---- image propagation ----
-            masked_frames = frames * (1 - masks_dilated)
+            masked_frames = frames.mul_(1 - masks_dilated)
+            del frames
             # ensure a minimum of 100 frames for image propagation
             subvideo_length_img_prop = min(100, self.sub_video_length)
             if video_length > subvideo_length_img_prop:
@@ -254,6 +254,7 @@ class PropainterInpaint:
                     updated_masks_sub = updated_local_masks_sub.view(b, t, 1, h, w)
                     updated_frames.append(updated_frames_sub[:, pad_len_s:e_f - s_f - pad_len_e])
                     updated_masks.append(updated_masks_sub[:, pad_len_s:e_f - s_f - pad_len_e])
+                    del prop_imgs_sub, updated_local_masks_sub, updated_frames_sub, updated_masks_sub
 
                 updated_frames = torch.cat(updated_frames, dim=1)
                 updated_masks = torch.cat(updated_masks, dim=1)
@@ -261,8 +262,10 @@ class PropainterInpaint:
                 b, t, _, _, _ = masks_dilated.size()
                 prop_imgs, updated_local_masks = self.model.img_propagation(masked_frames, pred_flows_bi, masks_dilated,
                                                                        'nearest')
-                updated_frames = masked_frames + prop_imgs.view(b, t, 3, h, w) * masks_dilated
+                updated_frames = masked_frames.add_(prop_imgs.view(b, t, 3, h, w) * masks_dilated)
                 updated_masks = updated_local_masks.view(b, t, 1, h, w)
+                del prop_imgs
+            del masked_frames
 
         comp_frames = [None] * video_length
 
@@ -274,34 +277,29 @@ class PropainterInpaint:
 
         # ---- feature propagation + transformer ----
         for f in range(0, video_length, neighbor_stride):
-            neighbor_ids = [
-                i for i in range(max(0, f - neighbor_stride),
-                                 min(video_length, f + neighbor_stride + 1))
-            ]
+            start = max(0, f - neighbor_stride)
+            stop = min(video_length, f + neighbor_stride + 1)
+            targets = [i for i in range(start, stop) if active[i]]
+            if not targets:
+                continue
+            # Keep all neighbors and references as context, even when clean.
+            neighbor_ids = list(range(start, stop))
             ref_ids = get_ref_index(f, neighbor_ids, video_length, self.ref_stride, ref_num)
-            selected_imgs = updated_frames[:, neighbor_ids + ref_ids, :, :, :]
-            selected_masks = masks_dilated[:, neighbor_ids + ref_ids, :, :, :]
-            selected_update_masks = updated_masks[:, neighbor_ids + ref_ids, :, :, :]
-            selected_pred_flows_bi = (
-                pred_flows_bi[0][:, neighbor_ids[:-1], :, :, :], pred_flows_bi[1][:, neighbor_ids[:-1], :, :, :])
-
-            with torch.no_grad():
-                # 1.0 indicates mask
-                l_t = len(neighbor_ids)
-                pred_img = self.model(selected_imgs, selected_pred_flows_bi, selected_masks, selected_update_masks, l_t)
-                pred_img = pred_img.view(-1, 3, h, w)
-                pred_img = (pred_img + 1) / 2
-                pred_img = pred_img.cpu().permute(0, 2, 3, 1).numpy() * 255
-                for i, idx in enumerate(neighbor_ids):
-                    img = np.where(binary_masks[idx], pred_img[i].astype(np.uint8), ori_frames[idx])
-                    if comp_frames[idx] is None:
-                        comp_frames[idx] = img
-                    else:
-                        comp_frames[idx] = comp_frames[idx].astype(np.float32) * 0.5 + img.astype(np.float32) * 0.5
-                    comp_frames[idx] = comp_frames[idx].astype(np.uint8)
-        # save videos frame
-        comp_frames = [cv2.cvtColor(i, cv2.COLOR_RGB2BGR) for i in comp_frames]
-        return comp_frames
+            indices = neighbor_ids + ref_ids
+            flows = tuple(flow[:, start:stop-1] for flow in pred_flows_bi)
+            output_indices = None if len(targets) == len(neighbor_ids) else [i-start for i in targets]
+            pred = self.model(updated_frames[:, indices], flows, masks_dilated[:, indices],
+                              updated_masks[:, indices], len(neighbor_ids),
+                              output_indices=output_indices).view(-1, 3, h, w)
+            rgb = ((pred + 1) / 2 * 255).to(torch.uint8).cpu().permute(0, 2, 3, 1).numpy()
+            del pred
+            for i, image in zip(targets, rgb, strict=True):
+                if comp_frames[i] is not None:
+                    # Preserve the original truncation after each pairwise average.
+                    image = (np.add(comp_frames[i], image, dtype=np.uint16) // 2).astype(np.uint8)
+                comp_frames[i] = image
+        return [np.where(binary_masks[i, :, :, None], image[:, :, ::-1], ori_frames[i])
+                if active[i] else ori_frames[i].copy() for i, image in enumerate(comp_frames)]
 
     def __call__(self, input_frames: List[np.ndarray], input_mask: np.ndarray):
         """

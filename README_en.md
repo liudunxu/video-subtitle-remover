@@ -38,8 +38,10 @@ Choose **one** hardware extra in place of `cpu`. The following commands use `--n
 |---|---|---|
 | Linux CPU | `cpu` | CLI and HTTP |
 | Linux with NVIDIA CUDA 12.6 | `cuda12` | CLI and HTTP, recommended for GPU serving |
-| Apple Silicon | `macos` | CLI and HTTP, Glyph runs on CPU |
+| Apple Silicon | `macos` | CLI and HTTP. STTN supports MPS with both mask strategies. OCR and ProPainter run on CPU. |
 | Windows AMD / Intel GPU | `directml` | Native CLI. For HTTP, install the Linux environment under WSL2. |
+
+Paddle and PyTorch detect available devices independently by default. The pipeline adjusts thread counts, prefetch depth and inference batches to CPU limits and available system and GPU memory. To run both OCR and repair on the CPU, set `Main.HardwareAcceleration` to `false` in the working directory’s `config/config.json` and restart.
 
 The HTTP queue requires POSIX file locks. The service accepts server paths and remote URLs without authentication. Bind to localhost and configure authentication, network isolation and upload limits before exposing it externally.
 

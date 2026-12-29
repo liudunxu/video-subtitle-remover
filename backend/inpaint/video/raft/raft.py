@@ -80,13 +80,12 @@ class RAFT(nn.Module):
         image1 = image1.contiguous()
         image2 = image2.contiguous()
 
-        hdim = self.hidden_dim
-        cdim = self.context_dim
-
-        # run the feature network
         with torch.amp.autocast('cuda', enabled=self.args.mixed_precision):
             fmap1, fmap2 = self.fnet([image1, image2])
+            context = self.cnet(image1)
+        return self.estimate_flow(image1, fmap1, fmap2, context, iters, flow_init, test_mode)
 
+    def estimate_flow(self, image1, fmap1, fmap2, context, iters, flow_init=None, test_mode=True):
         fmap1 = fmap1.float()
         fmap2 = fmap2.float()
         
@@ -95,10 +94,8 @@ class RAFT(nn.Module):
         else:
             corr_fn = CorrBlock(fmap1, fmap2, radius=self.args.corr_radius)
 
-        # run the context network
         with torch.amp.autocast('cuda', enabled=self.args.mixed_precision):
-            cnet = self.cnet(image1)
-            net, inp = torch.split(cnet, [hdim, cdim], dim=1)
+            net, inp = torch.split(context, [self.hidden_dim, self.context_dim], dim=1)
             net = torch.tanh(net)
             inp = torch.relu(inp)
 

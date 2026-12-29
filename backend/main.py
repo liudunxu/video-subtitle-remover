@@ -15,7 +15,7 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend.config import config, InpaintMode, SubtitleDetectMode
-from backend.tools.hardware_accelerator import HardwareAccelerator
+from backend.tools.hardware_accelerator import HardwareAccelerator, prefetch_limit
 from backend.tools.common_tools import is_video_or_image, is_image_file, get_readable_path, read_image
 from backend.tools.inpaint_tools import create_mask, batch_generator, expand_frame_ranges
 from backend.tools.model_config import ModelConfig
@@ -88,13 +88,32 @@ class SubtitleRemover:
         model = STTNAutoInpaint(self.hardware_accelerator.device, self.model_config.STTN_AUTO_MODEL_PATH)
         model(self, tbar)
 
-    def video_inpaint(self, tbar, model):
+    def _video_model(self):
+        mode = config.inpaintMode.value
+        if mode == InpaintMode.STTN_DET:
+            from backend.inpaint.sttn_det_inpaint import STTNDetInpaint
+            return STTNDetInpaint(self.hardware_accelerator.device, self.model_config.STTN_DET_MODEL_PATH)
+        if mode == InpaintMode.LAMA:
+            return self.lama_inpaint
+        if mode == InpaintMode.PROPAINTER:
+            from backend.inpaint.propainter_inpaint import PropainterInpaint
+            device = self.hardware_accelerator.device if self.hardware_accelerator.has_cuda() else torch.device("cpu")
+            return PropainterInpaint(device, self.model_config.PROPAINTER_MODEL_DIR, config.propainterMaxLoadNum.value)
+        if mode == InpaintMode.OPENCV:
+            from backend.inpaint.opencv_inpaint import OpenCVInpaint
+            return OpenCVInpaint()
+        raise ValueError(f'Unsupported inpaint mode: {mode}')
+
+    def video_inpaint(self, tbar, model=None):
         detector = getattr(self, 'sub_detector', None) or SubtitleDetect(self.video_path, self.sub_areas)
         boxes = detector.find_subtitle_frame_no(sub_remover=self)
         if not boxes:
             raise ValueError('未检测到任何字幕，请检查文件和选区')
+        if model is None:
+            model = self._video_model()
         intervals = detector.find_continuous_ranges_with_same_mask(boxes)
-        propainter = config.inpaintMode.value == InpaintMode.PROPAINTER
+        mode = config.inpaintMode.value
+        propainter = mode == InpaintMode.PROPAINTER
         if propainter:
             intervals = detector.split_range_by_scene(intervals, detector.get_scene_div_frame_no(self.video_path))
             limit = config.propainterMaxLoadNum.value
@@ -102,11 +121,16 @@ class SubtitleRemover:
             intervals = expand_frame_ranges(intervals, config.subtitleTimelineBackwardFrameCount.value,
                                             config.subtitleTimelineForwardFrameCount.value)
             intervals = detector.filter_and_merge_intervals(intervals, config.sttnReferenceLength.value)
-            limit = config.getSttnMaxLoadNum()
+            if mode == InpaintMode.LAMA:
+                limit = model.batch_size
+            elif mode == InpaintMode.OPENCV:
+                limit = 1
+            else:
+                limit = config.getSttnMaxLoadNum()
         # The OCR scan counted actual frames. Container metadata may differ.
         count = getattr(detector, 'decoded_frame_count', self.frame_count)
         ends = {start: min(end, count) if count else end for start, end in intervals}
-        reader = FramePrefetcher(self.video_cap)
+        reader = FramePrefetcher(self.video_cap, buffer_size=prefetch_limit(self.mask_size, limit))
         index = 0
         try:
             while True:
@@ -125,8 +149,7 @@ class SubtitleRemover:
                     coords = boxes[index]
                 else:
                     coords = list(dict.fromkeys(
-                        (x0, x1, y0, y1) for i in numbers for x0, x1, y0, y1 in boxes.get(i, ())
-                        if y1-y0 - (x1-x0) <= config.subtitleYXAxisDifferencePixel.value
+                        tuple(box) for i in numbers for box in boxes.get(i, ()) if SubtitleDetect.passes_shape_filter(box)
                     ))
                 mask = create_mask(self.mask_size, coords)
                 for chunk in batch_generator(numbers, limit):
@@ -176,20 +199,8 @@ class SubtitleRemover:
             with tqdm(total=self.frame_count, unit='frame', file=sys.__stdout__, desc='Subtitle Removing') as tbar, self.video_output():
                 if mode == InpaintMode.STTN_AUTO:
                     self.sttn_auto_mode(tbar)
-                elif mode == InpaintMode.STTN_DET:
-                    from backend.inpaint.sttn_det_inpaint import STTNDetInpaint
-                    self.video_inpaint(tbar, STTNDetInpaint(self.hardware_accelerator.device, self.model_config.STTN_DET_MODEL_PATH))
-                elif mode == InpaintMode.LAMA:
-                    self.video_inpaint(tbar, self.lama_inpaint)
-                elif mode == InpaintMode.PROPAINTER:
-                    from backend.inpaint.propainter_inpaint import PropainterInpaint
-                    device = self.hardware_accelerator.device if self.hardware_accelerator.has_cuda() else torch.device("cpu")
-                    self.video_inpaint(tbar, PropainterInpaint(device, self.model_config.PROPAINTER_MODEL_DIR, config.propainterMaxLoadNum.value))
-                elif mode == InpaintMode.OPENCV:
-                    from backend.inpaint.opencv_inpaint import OpenCVInpaint
-                    self.video_inpaint(tbar, OpenCVInpaint())
                 else:
-                    raise ValueError(f'Unsupported inpaint mode: {mode}')
+                    self.video_inpaint(tbar)
         self.append_output(f'[完成] 字幕移除成功, 文件已保存到 {self.video_out_path}')
         self.append_output(f'处理时间: {round(time.monotonic() - start_time)}秒')
         self.progress_total = 100
@@ -201,7 +212,8 @@ class SubtitleRemover:
             accelerator_name = self.hardware_accelerator.accelerator_name
             if accelerator_name == 'DirectML' and config.inpaintMode.value in [InpaintMode.STTN_AUTO, InpaintMode.STTN_DET]:
                 model_device = 'DirectML'
-            if self.hardware_accelerator.has_cuda() or self.hardware_accelerator.has_mps():
+            if self.hardware_accelerator.has_cuda() or (
+                    self.hardware_accelerator.has_mps() and config.inpaintMode.value != InpaintMode.PROPAINTER):
                 model_device = accelerator_name
         self.append_output(f'去除字幕模型: {model_friendly_name} ({model_device})')
         providers = ", ".join(self.hardware_accelerator.onnx_providers)

@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from backend.inpaint.utils.spectral_norm import spectral_norm as _spectral_norm
+from backend.tools.hardware_accelerator import memory_limited_batch
 
 
 class BaseNetwork(nn.Module):
@@ -139,6 +140,16 @@ class Attention(nn.Module):
     """
 
     def forward(self, query, key, value):
+        # Split query rows only. Every softmax still sees all temporal keys.
+        row_bytes = 2 * query.size(0) * key.size(1) * query.element_size()
+        if not self.training and query.size(1) * row_bytes > 64 << 20:
+            rows = memory_limited_batch(query.device, query.size(1), row_bytes)
+            if rows < query.size(1):
+                return torch.cat([self._attention(q, key, value) for q in query.split(rows, dim=1)], dim=1)
+        return self._attention(query, key, value)
+
+    @staticmethod
+    def _attention(query, key, value):
         scores = torch.matmul(query, key.transpose(-2, -1))
         scores.div_(math.sqrt(query.size(-1)))
         p_attn = F.softmax(scores, dim=-1)

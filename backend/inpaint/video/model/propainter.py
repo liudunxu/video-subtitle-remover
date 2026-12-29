@@ -8,6 +8,7 @@ import torchvision
 
 from einops import rearrange
 
+from backend.inpaint.utils.sttn_utils import frame_batches
 from backend.inpaint.video.model.modules.base_module import BaseNetwork
 from backend.inpaint.video.model.modules.sparse_transformer import TemporalSparseTransformerBlock, SoftSplit, SoftComp
 from backend.inpaint.video.model.modules.spectral_norm import spectral_norm as _spectral_norm
@@ -321,7 +322,7 @@ class InpaintGenerator(BaseNetwork):
         return prop_frames, updated_masks
 
     def forward(self, masked_frames, completed_flows, masks_in, masks_updated, num_local_frames,
-                interpolation='bilinear', t_dilation=2):
+                interpolation='bilinear', t_dilation=2, output_indices=None):
         """
         Args:
             masks_in: original mask
@@ -374,8 +375,9 @@ class InpaintGenerator(BaseNetwork):
             output = self.decoder(enc_feat.view(-1, c, h, w))
             output = torch.tanh(output).view(b, t, 3, ori_h, ori_w)
         else:
-            output = self.decoder(enc_feat[:, :l_t].view(-1, c, h, w))
-            output = torch.tanh(output).view(b, l_t, 3, ori_h, ori_w)
+            local = enc_feat[:, :l_t] if output_indices is None else enc_feat[:, output_indices]
+            output = frame_batches(self.decoder, local.reshape(-1, c, h, w), ori_h * ori_w, decode=True)
+            output = torch.tanh(output).view(b, local.size(1), 3, ori_h, ori_w)
 
         return output
 

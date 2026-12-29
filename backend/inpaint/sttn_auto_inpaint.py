@@ -4,6 +4,7 @@ import numpy as np
 from backend.config import config
 from backend.inpaint.sttn.auto_sttn import InpaintGenerator
 from backend.inpaint.utils.sttn_utils import STTNInference
+from backend.tools.hardware_accelerator import prefetch_limit
 from backend.tools.inpaint_tools import get_band_driven_split_h, get_inpaint_area_by_mask, is_frame_number_in_ab_sections
 from backend.tools.video_io import FramePrefetcher
 
@@ -31,7 +32,7 @@ class STTNAutoInpaint(STTNInference):
             capacity = int(vram_mb * 1024 * 1024 / (width * height * 12))
             limit = min(limit, max(10, capacity))
 
-        reader = FramePrefetcher(remover.video_cap)
+        reader = FramePrefetcher(remover.video_cap, buffer_size=prefetch_limit(mask.shape, limit))
         index = 0
         try:
             while True:

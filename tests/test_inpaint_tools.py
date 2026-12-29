@@ -6,8 +6,9 @@ Run with:
 import unittest
 
 import numpy as np
+import pytest
 
-from backend.config import config
+from backend.config import InpaintMode, config
 from backend.tools.inpaint_tools import create_mask
 
 
@@ -201,8 +202,14 @@ def test_ocr_retrieves_only_samples_and_reuses_peek(monkeypatch):
     cap.release.assert_called_once()
 
 
-def test_last_frame_mask_is_used_and_long_interval_is_streamed(monkeypatch):
+@pytest.mark.parametrize("mode,backward,expected", [
+    (InpaintMode.STTN_DET, 3, [[4, 5], [6, 7]]),
+    (InpaintMode.LAMA, 6, [[1, 2, 3, 4], [5, 6, 7]]),
+    (InpaintMode.OPENCV, 3, [[4], [5], [6], [7]]),
+])
+def test_last_frame_mask_is_used_and_long_interval_is_streamed(monkeypatch, mode, backward, expected):
     from unittest.mock import Mock
+    from backend.inpaint.lama_inpaint import LamaInpaint
     from backend.main import SubtitleRemover
     from backend.tools.subtitle_detect import SubtitleDetect
 
@@ -216,7 +223,8 @@ def test_last_frame_mask_is_used_and_long_interval_is_streamed(monkeypatch):
     remover.update_progress = Mock()
     remover.video_cap.read.side_effect = [(True, i) for i in range(1, 8)] + [(False, None)]
     monkeypatch.setattr(config, 'getSttnMaxLoadNum', lambda: 2)
-    monkeypatch.setattr(config.subtitleTimelineBackwardFrameCount, 'value', 3)
+    monkeypatch.setattr(config.inpaintMode, 'value', mode)
+    monkeypatch.setattr(config.subtitleTimelineBackwardFrameCount, 'value', backward)
     batches = []
 
     def model(frames, mask):
@@ -224,9 +232,102 @@ def test_last_frame_mask_is_used_and_long_interval_is_streamed(monkeypatch):
         batches.append(frames)
         return frames
 
+    model.batch_size = LamaInpaint.batch_size
     remover.video_inpaint(Mock(), model)
-    assert batches == [[4, 5], [6, 7]]
+    assert batches == expected
     assert [call.args[0] for call in remover.video_writer.write.call_args_list] == list(range(1, 8))
+
+
+def test_empty_ocr_does_not_load_video_model():
+    from unittest.mock import Mock
+    from backend.main import SubtitleRemover
+
+    remover = object.__new__(SubtitleRemover)
+    remover.sub_detector = Mock()
+    remover.sub_detector.find_subtitle_frame_no.return_value = {}
+    remover._video_model = Mock()
+    with pytest.raises(ValueError, match="未检测到"):
+        remover.video_inpaint(Mock())
+    remover._video_model.assert_not_called()
+
+
+def test_mixed_resize_preserves_thin_strokes_on_either_axis():
+    from backend.tools.inpaint_tools import resize_mask_coverage
+
+    mask = np.zeros((4, 24), np.uint8)
+    mask[1:3, 5] = 255
+    mask[3, 23] = 1
+    expected = np.zeros((8, 4), np.uint8)
+    expected[2:6, 0] = expected[6:, 3] = 255
+    np.testing.assert_array_equal(resize_mask_coverage(mask, (4, 8)), expected)
+    np.testing.assert_array_equal(resize_mask_coverage(mask.T, (8, 4)), expected.T)
+
+
+def test_sttn_duplicate_bands_paint_once_and_distant_lines_stay_separate(monkeypatch):
+    from unittest.mock import Mock
+    import cv2
+    from backend.inpaint.sttn_det_inpaint import STTNDetInpaint
+
+    monkeypatch.setattr(config.subtitleAreaDeviationPixelY, 'value', 16)
+    frame = np.full((640, 100, 3), [10, 20, 30], np.uint8)
+    mask = np.zeros(frame.shape[:2], np.uint8)
+    mask[130:144, 18:29] = mask[193:207, 40:63] = mask[610:, 90:] = 255
+    model = object.__new__(STTNDetInpaint)
+    model.model_input_width, model.model_input_height, model.band_margin = 100, 240, 80
+    fill = np.array([160, 80, 20], np.uint8)
+    model.inpaint = Mock(side_effect=lambda frames, masks: [np.full_like(f, fill[::-1]) for f in frames])
+    results = model([frame, frame], mask)
+    assert model.inpaint.call_count == 2
+    core = (mask > 0).astype(np.float32)
+    alpha = np.maximum(core, cv2.GaussianBlur(core, (0, 0), 2))[:, :, None]
+    expected = (alpha * fill + (1 - alpha) * frame).astype(np.uint8)
+    for result in results:
+        np.testing.assert_array_equal(result, expected)
+
+
+def test_sttn_shared_and_per_frame_masks_preserve_rgb_and_blend_neighbors():
+    from unittest.mock import Mock
+    import torch
+    from backend.inpaint.utils.sttn_utils import STTNInference
+
+    model = object.__new__(STTNInference)
+    model.device, model.neighbor_stride, model.ref_length = 'cpu', 1, 3
+    model.model = Mock()
+    model.model.encoder.side_effect = model.model.infer.side_effect = lambda x: x
+    frames = [np.full((2, 4, 3), [8, 20, 40+i], np.uint8) for i in range(3)]
+    empty = np.zeros((2, 4), np.uint8)
+    mask = empty.copy()
+    mask[:, 0] = 255
+    clean = model.inpaint(frames, [empty] * 3)
+    model.model.encoder.assert_not_called()
+    np.testing.assert_array_equal(clean, np.array(frames)[:, :, :, ::-1])
+    for masks in ([mask] * 3, [mask, empty, mask[:, ::-1]]):
+        values = iter([100., -100., 100.])
+        model.model.decoder.side_effect = lambda x: torch.full_like(x, next(values))
+        output = model.inpaint(frames, masks)
+        for i, value in enumerate([127.5, 191.25, 127.5]):
+            expected = np.where(masks[i][:, :, None], value, frames[i][:, :, ::-1])
+            np.testing.assert_array_equal(output[i], expected)
+
+
+def test_sttn_encoder_batches_keep_distant_clean_reference(monkeypatch):
+    from unittest.mock import Mock
+    from backend.inpaint.utils.sttn_utils import STTNInference
+
+    monkeypatch.setattr('backend.tools.hardware_accelerator.available_memory', lambda device: 8 << 30)
+    model = object.__new__(STTNInference)
+    model.device, model.neighbor_stride, model.ref_length = 'cpu', 1, 20
+    model.model = Mock()
+    model.model.encoder.side_effect = lambda x: x[:, :, :1, :1].clone()
+    model.model.infer.side_effect = lambda x: x
+    model.model.decoder.side_effect = lambda x: x.expand(-1, -1, 240, 432)
+    frames = [np.full((240, 432, 3), i, np.uint8) for i in range(17)]
+    masks = [np.zeros((240, 432), np.uint8) for _ in frames]
+    masks[0][2, 3] = 255
+    model.inpaint(frames, masks, extra_reference_indices=[16])
+    assert [len(c.args[0]) for c in model.model.encoder.call_args_list] == [16, 1]
+    contexts = [((c.args[0][:, 0, 0, 0]+1)*127.5).round().tolist() for c in model.model.infer.call_args_list]
+    assert contexts == [[0, 1, 16], [0, 1, 2, 16]]
 
 
 def test_sttn_opaque_core_with_color_and_thin_mask():

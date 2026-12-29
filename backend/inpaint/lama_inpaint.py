@@ -5,8 +5,11 @@ import numpy as np
 from PIL import Image
 from backend.inpaint.utils.lama_util import prepare_img_and_mask, get_image, pad_img_to_modulo
 from backend.tools.inpaint_tools import get_inpaint_area_by_mask
+from backend.tools.hardware_accelerator import memory_limited_batch
 
 class LamaInpaint:
+    batch_size = 4
+
     def __init__(self, device: torch.device = torch.device("cuda" if torch.cuda.is_available() else "cpu"), model_path='big-lama.pt') -> None:
         self.model = torch.jit.load(model_path, map_location=device)
         self.model.eval()
@@ -35,13 +38,14 @@ class LamaInpaint:
             # Reuse the same padded mask across bounded model batches.
             padded = pad_img_to_modulo(get_image(mask), 8)
             tensor = torch.from_numpy(padded > 0).to(self.device, dtype=torch.long)
-            for start in range(0, len(input_frames), 4):
-                batch = input_frames[start:start+4]
+            limit = memory_limited_batch(self.device, self.batch_size, padded.size * 1024)
+            for start in range(0, len(input_frames), limit):
+                batch = input_frames[start:start+limit]
                 images = np.stack([pad_img_to_modulo(get_image(frame[y0:y1]), 8) for frame in batch])
                 inputs = torch.from_numpy(images).to(self.device)
                 prediction = self.model(inputs, tensor.expand(len(batch), -1, -1, -1))
                 prediction = prediction[:, :, :y1-y0, :width].permute(0, 2, 3, 1)
                 filled = prediction.mul(255).clamp_(0, 255).to(torch.uint8).cpu().numpy()
-                for frame, fill in zip(output[start:start+4], filled, strict=True):
+                for frame, fill in zip(output[start:start+limit], filled, strict=True):
                     cv2.copyTo(fill, mask, frame[y0:y1])
         return output

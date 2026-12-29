@@ -38,8 +38,10 @@ uv sync --python 3.12 --extra cpu
 |---|---|---|
 | Linux CPU | `cpu` | CLI、HTTP |
 | Linux + NVIDIA CUDA 12.6 | `cuda12` | CLI、HTTP，推荐用于 GPU 服务 |
-| macOS Apple Silicon | `macos` | CLI、HTTP，Glyph 使用 CPU |
+| macOS Apple Silicon | `macos` | CLI、HTTP，STTN 含 Glyph 可用 MPS，OCR 和 ProPainter 使用 CPU |
 | Windows AMD / Intel GPU | `directml` | 原生 CLI，HTTP 服务请在 WSL2 的 Linux 环境安装 |
+
+默认自动选择硬件。Paddle 和 PyTorch 分别检测可用设备，程序根据 CPU 配额、可用内存和显存调整线程数、预取量和推理批量。要强制 OCR 和修复都使用 CPU，在工作目录的 `config/config.json` 中将 `Main.HardwareAcceleration` 设为 `false` 后重启。详见[设备选择与资源占用](docs/architecture.md#设备选择与资源占用)。
 
 HTTP 队列依赖 POSIX 文件锁。服务默认无认证且可读取服务端文件和远程 URL，建议绑定本机地址。对外提供服务前请配置鉴权、网络隔离和上传限制。
 

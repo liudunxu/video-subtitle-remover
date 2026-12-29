@@ -276,6 +276,54 @@ class GlyphMaskTest(unittest.TestCase):
 
 
 class ScanAndInferenceTest(unittest.TestCase):
+    def test_device_routing_preserves_precision_and_cpu_override(self):
+        import torch
+        from backend.config import config
+        from backend.tools.hardware_accelerator import HardwareAccelerator
+
+        accelerator = HardwareAccelerator()
+        with patch.object(HardwareAccelerator, 'instance', return_value=accelerator), \
+                patch('backend.tools.model_config.ModelConfig'), \
+                patch('backend.inpaint.sttn_det_inpaint.STTNDetInpaint') as sttn, \
+                patch('backend.inpaint.propainter_inpaint.PropainterInpaint') as pp:
+            for enabled, cuda, mps, expected in [
+                    (False, True, True, ('cpu', 'cpu')),
+                    (True, False, False, ('cpu', 'cpu')),
+                    (True, False, True, ('mps', 'cpu')),
+                    (True, True, False, ('cuda:0', 'cuda:0'))]:
+                with patch.object(config.hardwareAcceleration, 'value', enabled), \
+                        patch.object(torch.cuda, 'is_available', return_value=cuda), \
+                        patch.object(torch.backends.mps, 'is_available', return_value=mps), \
+                        patch.object(torch.backends.mps, 'is_built', return_value=mps):
+                    accelerator.check_cuda_available()
+                    accelerator.check_mps_available()
+                    for mode, constructor, device in zip(('sttn', 'propainter'), (sttn, pp), expected):
+                        _, actual = pipeline._make_model(mode, api._normalize_options({'mode': mode, 'mask_strategy': 'glyph'}))
+                        self.assertEqual(actual, device)
+                        self.assertEqual(constructor.call_args.args[0], torch.device(device))
+                    self.assertFalse(pp.call_args.kwargs['use_fp16'])
+
+    def test_sttn_window_converts_mixed_predictions_to_bgr_and_rejects_invalid_frames(self):
+        frame = np.full((240, 432, 3), (5, 10, 15), np.uint8)
+        masks = np.full((2, 240, 432), 255, np.uint8)
+        jobs = build_windows(masks, [(0, 2)], 0)
+        model = Mock()
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(pipeline, '_make_model', return_value=(model, 'cpu')), \
+                patch.object(pipeline, '_read_frames', side_effect=lambda _: (frame for _ in masks)):
+            def infer(image):
+                model.inpaint.return_value = [frame, image]
+                pipeline._infer('sample', masks, jobs, 0, {'mode': 'sttn'}, Path(folder), Mock())
+
+            infer(frame.astype(np.float32) + 1.5)
+            saved = np.load(Path(folder)/'job00000.npy')
+            self.assertEqual(saved.dtype, np.uint8)
+            np.testing.assert_array_equal(saved[:, 0, 0], [[15, 10, 5], [16, 11, 6]])
+            with self.assertRaisesRegex(RuntimeError, 'non-finite'):
+                infer(np.full(frame.shape, np.nan))
+            with self.assertRaisesRegex(RuntimeError, 'geometry'):
+                infer(frame[:1])
+
     def test_shrink_retry_requires_both_sides_and_same_shot(self):
         full = [10, 110, 20, 50]
         short = [10, 75, 20, 50]

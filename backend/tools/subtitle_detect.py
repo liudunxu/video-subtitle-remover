@@ -6,7 +6,7 @@ import cv2
 from tqdm import tqdm
 
 from .model_config import ModelConfig
-from .common_tools import get_readable_path
+from .common_tools import cpu_thread_limit, get_readable_path
 from .ocr import get_coordinates
 from backend.config import config
 from backend.scenedetect import scene_detect
@@ -23,7 +23,6 @@ _DET_PARAM_ALIASES = {
     "det_limit_type": ("det_limit_type", "limit_type"),
     "det_db_unclip_ratio": ("det_db_unclip_ratio", "unclip_ratio"),
 }
-
 
 def _accepted_init_params(cls):
     """返回 (形参名集合, 是否带 **kwargs)。取不到签名时保守返回带 **kwargs。"""
@@ -127,7 +126,8 @@ class SubtitleDetect:
         # 只有装了 paddlepaddle-gpu（而非 paddlepaddle）时，is_compiled_with_cuda() 才为 True。
         # paddle 2.6.x 没有 paddle.device.is_available()，改用 paddle.device.cuda.device_count() > 0
         # 来探测运行时 GPU 是否真的可见（编译期有 CUDA ≠ 运行时能找到设备）。
-        use_gpu = paddle.device.is_compiled_with_cuda() and paddle.device.cuda.device_count() > 0
+        use_gpu = (config.hardwareAcceleration.value and paddle.device.is_compiled_with_cuda()
+                   and paddle.device.cuda.device_count() > 0)
         device = "gpu" if use_gpu else "cpu"
         # 把 det_db_* 阈值映射为当前 paddleocr 版本真正接受的参数名
         # （2.x: det_db_thresh/det_db_box_thresh/det_limit_side_len；
@@ -144,6 +144,10 @@ class SubtitleDetect:
             device=device,
             enable_hpi=enable_hpi,
         )
+        if not use_gpu:
+            accepted, has_kwargs = _accepted_init_params(TextDetection)
+            if has_kwargs or "cpu_threads" in accepted:
+                base_kwargs["cpu_threads"] = min(10, cpu_thread_limit())  # PaddleOCR defaults to 10.
         try:
             detector = TextDetection(**base_kwargs, **threshold_kwargs)
         except Exception as exc:
@@ -168,6 +172,11 @@ class SubtitleDetect:
                 applied[name] = "?"
         print(f"INFO: SubtitleDetect TextDetection init: device={device}, thresholds={threshold_kwargs or 'default'}, applied={applied}")
         return detector
+
+    def release_model(self):
+        """Keep cached boxes but drop the Paddle predictor before loading the repair model."""
+        self.__dict__.pop("text_detector", None)
+        self._score_filter_min = None
 
     @staticmethod
     def _box_inside_ratio(box, area):
@@ -219,7 +228,7 @@ class SubtitleDetect:
         frame_count = video_cap.get(cv2.CAP_PROP_FRAME_COUNT)
         tbar = tqdm(total=int(frame_count), unit='frame', position=0, file=sys.__stdout__, desc='Subtitle Finding')
         current_frame_no = 0
-        # 阶段1：采样检测，仅对每隔 sample_step 帧执行 OCR
+        # 阶段1：按步长采样，额外检查未落在采样点的末帧。
         sampled_results = {}  # frame_no -> temp_list
         if sub_remover:
             sub_remover.append_output('[处理中] 开始查找字幕...')
@@ -231,7 +240,7 @@ class SubtitleDetect:
                 tbar.update(1)
                 if not is_frame_number_in_ab_sections(index, sections):
                     continue
-                if index % self.SAMPLE_STEP == 0:
+                if index % self.SAMPLE_STEP == 0 or current_frame_no == frame_count:
                     ok, frame = video_cap.retrieve()
                     if not ok or frame is None:
                         raise RuntimeError(f'Could not retrieve OCR frame {current_frame_no}')
@@ -253,6 +262,8 @@ class SubtitleDetect:
             if next_f - f <= max_gap:
                 fill_mask = sampled_results[f]
                 for fill_f in range(f + 1, next_f):
+                    if not is_frame_number_in_ab_sections(fill_f - 1, sections):
+                        break
                     subtitle_frame_no_box_dict[fill_f] = fill_mask
         # 添加最后一个检测帧
         if detected_nos:
@@ -261,6 +272,7 @@ class SubtitleDetect:
         if sub_remover:
             sub_remover.append_output('[结束] 查找字幕完成...')
         self._frame_no_box_cache = subtitle_frame_no_box_dict
+        self.release_model()
         return subtitle_frame_no_box_dict
 
     @staticmethod
@@ -307,17 +319,34 @@ class SubtitleDetect:
         xmin1, xmax1, ymin1, ymax1 = region1
         xmin2, xmax2, ymin2, ymax2 = region2
 
-        return abs(xmin1 - xmin2) <= config.subtitleAreaPixelToleranceXPixel.value and abs(xmax1 - xmax2) <= config.subtitleAreaPixelToleranceXPixel.value and \
-            abs(ymin1 - ymin2) <= config.subtitleAreaPixelToleranceYPixel.value and abs(ymax1 - ymax2) <= config.subtitleAreaPixelToleranceYPixel.value
+        return (max(xmin1, xmin2) < min(xmax1, xmax2) and max(ymin1, ymin2) < min(ymax1, ymax2)
+                and max(abs(xmin1 - xmin2), abs(xmax1 - xmax2)) <= config.subtitleAreaPixelToleranceXPixel.value
+                and max(abs(ymin1 - ymin2), abs(ymax1 - ymax2)) <= config.subtitleAreaPixelToleranceYPixel.value)
+
+    @staticmethod
+    def passes_shape_filter(box):
+        x0, x1, y0, y1 = box
+        return y1-y0 - (x1-x0) <= config.subtitleYXAxisDifferencePixel.value
 
     def unify_regions(self, raw_regions):
-        """将连续相似的区域统一，保持列表结构。"""
+        """连续相似帧逐框取并集，始终用该段首帧判断偏移，避免逐帧漂移。"""
         unified = {}
-        previous = []
+        anchor = []
+        accepted = self.passes_shape_filter
         for key in sorted(raw_regions):
-            previous = [previous[i] if i < len(previous) and self.are_similar(box, previous[i]) else box
-                        for i, box in enumerate(raw_regions[key])]
-            unified[key] = previous
+            boxes = raw_regions[key]
+            previous = unified.get(key - 1)
+            if (previous is not None and len(boxes) == len(anchor)
+                    and all(self.are_similar(box, first) for box, first in zip(boxes, anchor))):
+                merged = [(min(left, x0), max(right, x1), min(top, y0), max(bottom, y1))
+                          for (left, right, top, bottom), (x0, x1, y0, y1) in zip(previous, boxes)]
+                # 同段各帧共享一份列表，确认合并不改变长宽筛选结果后再更新。
+                if all(accepted(a) == accepted(b) == accepted(c) for a, b, c in zip(previous, boxes, merged)):
+                    previous[:] = merged
+                    unified[key] = previous
+                    continue
+            anchor = boxes
+            unified[key] = list(boxes)
         return unified
 
     @staticmethod

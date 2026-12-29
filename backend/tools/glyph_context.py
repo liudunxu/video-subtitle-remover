@@ -293,6 +293,17 @@ def local_ocr_boxes(frame, detector, area):
             and 0 < d-c <= .84*height and b-a > 1.5*(d-c)]
 
 
+def _has_dark_outline(labels, k, stats, s, v):
+    x, y, w, h, size = stats[k]
+    # A 5x5 dilation only reaches two pixels beyond the component.
+    roi = np.s_[max(0, y-2):y+h+2, max(0, x-2):x+w+2]
+    pixels = (labels[roi] == k).astype(np.uint8)
+    if np.count_nonzero((v[roi] >= 210) & (s[roi] <= 55) & (pixels > 0)) < max(3, .25*size):
+        return False
+    ring = (cv2.dilate(pixels, np.ones((5, 5), np.uint8)) > 0) & (pixels == 0)
+    return np.mean(v[roi][ring] < 100) >= .6
+
+
 def outlined_text_regions(frame, area):
     """Propose current-frame rows when background lettering confuses local OCR.
 
@@ -312,11 +323,7 @@ def outlined_text_regions(frame, area):
             continue
         if x == 0 or y == 0 or x+w >= crop.shape[1] or y+h >= crop.shape[0]:
             continue
-        pixels = (labels == k).astype('uint8')
-        if np.count_nonzero((v >= 210) & (s <= 55) & (pixels > 0)) < max(3, .25*size):
-            continue
-        ring = (cv2.dilate(pixels, np.ones((5, 5), np.uint8)) > 0) & (pixels == 0)
-        if np.mean(v[ring] < 100) < .6:
+        if not _has_dark_outline(labels, k, stats, s, v):
             continue
         parts.append([x+ax0, x+w+ax0, y+ay0, y+h+ay0])
     groups = []
@@ -365,13 +372,9 @@ def outlined_local_mask(frame, boxes, area, radius=5):
                 continue
             if not by0-3 <= y0+y+ch/2 <= by1+3:
                 continue
-            pix = (labels == k).astype('uint8')
-            if np.count_nonzero((v >= 210) & (s <= 55) & (pix > 0)) < max(3, .25*size):
+            if not _has_dark_outline(labels, k, stats, s, v):
                 continue
-            ring = (cv2.dilate(pix, np.ones((5, 5), np.uint8)) > 0) & (pix == 0)
-            if np.mean(v[ring] < 100) < .6:
-                continue
-            mask[y0:y1, x0:x1][pix > 0] = 255
+            mask[y0+y:y0+y+ch, x0+x:x0+x+w][labels[y:y+ch, x:x+w] == k] = 255
     mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1, 2*radius+1)))
     mask[:ay0] = 0
     mask[ay1:] = 0

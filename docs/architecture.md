@@ -50,6 +50,23 @@ flowchart TD
 - **整区重绘**会影响背景。`empty_detection_full_inpaint=true` 只在空检测触发重绘时设置 `fallback_triggered=true`。`sttn_skip_detection=true` 直接跳过擦除 OCR，仍可能先自动定位，此时 `fallback_triggered=false`。没有选区时整帧都有可能被重绘。
 - **Glyph** 用当前帧笔画生成掩膜，先做受限补检与标题保护，再按镜头分窗。参阅[处理顺序](glyph_pipeline.md#当前执行顺序)和[窗口示意](glyph_pipeline.md#推理传播与编码)。
 
+## 设备选择与资源占用
+
+`config/config.json` 中的 `Main.HardwareAcceleration=false` 让 OCR 和修复都使用 CPU。默认开启时，PaddleOCR 仅在 Paddle 支持 CUDA 且能看到设备时使用 GPU。修复按模型支持情况优先选择 CUDA、Apple MPS、DirectML，无法加速时使用 CPU。Glyph 实际使用的设备记录在 `processing.device`。要求 GPU 的服务仍需通过启动自检。
+
+| 处理阶段 | 可用的加速路径 | 减少资源占用的方式 |
+|---|---|---|
+| 区域定位、字幕检测 | Paddle CUDA | 定位采样点相邻时连续读帧。擦除 OCR 结束后释放检测器引用，保留已检测的框 |
+| STTN | CUDA、Apple MPS，传统 CLI 还支持 DirectML | 逐帧卷积按像素量和内存余量分批。较大的注意力矩阵可按查询行分块，每行仍看到全部邻帧和参考帧。相同矩形掩膜只传输一份 |
+| ProPainter | CUDA | 双向光流复用每帧的特征，按内存余量分批计算相邻帧对。跳过无目标的局部邻域，其余邻域保留清晰上下文，只解码有掩膜的帧 |
+| LaMa / OpenCV | LaMa 可用 CUDA 和 MPS，OpenCV 使用 CPU | 检测驱动的视频路径每批分别装入最多 4 帧和 1 帧 |
+
+CPU 线程上限参考逻辑核数、进程亲和性、Linux 容器的 `/sys/fs/cgroup/cpu.max` 和用户设置的 OpenMP、MKL 线程限制。初始化硬件时只调低超出上限的 PyTorch 线程数。CPU OCR 至多 10 线程，可选修边至多 8 线程。
+
+主机可用内存由 psutil 读取，Linux 还参考标准 cgroup v2 挂载下的 `memory.max` 和 `memory.current`。CUDA 按所选设备的空闲显存和 PyTorch 可复用缓存估算，MPS 取主机可用内存与建议工作集剩余额度的较小值。预取队列最多 10 帧，约占主机可用内存的 1/32 以内。卷积、光流等阶段各按约四分之一的当前可用空间估算批量，读不到余量时按 256 MiB 估算，最小批量为 1。
+
+这些估算不能保证一定装得下模型。STTN 逐帧卷积和 ProPainter 解码遇到 CUDA 内存不足时会缩小当前批量重试。单帧仍失败时返回错误。不会因此降低模型分辨率、改变 Glyph 窗口或自动切成整区重绘。
+
 ## 工作目录与恢复
 
 每个 HTTP 服务进程独占一个 `VSR_API_WORK_DIR`。所有权锁避免两个进程恢复同一任务。客户端用 `job_store_id` 确认服务地址仍对应原工作目录。

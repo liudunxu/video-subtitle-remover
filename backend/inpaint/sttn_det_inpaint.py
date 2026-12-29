@@ -6,7 +6,9 @@ import numpy as np
 
 from backend.inpaint.sttn.network_sttn import InpaintGenerator
 from backend.inpaint.utils.sttn_utils import STTNInference
-from backend.tools.inpaint_tools import get_inpaint_area_by_mask, get_band_driven_split_h, resolve_sttn_det_input_size
+from backend.tools.inpaint_tools import (
+    get_inpaint_area_by_mask, get_band_driven_split_h, resize_mask_coverage, resolve_sttn_det_input_size,
+)
 
 FEATHER_SIGMA = 2.0
 
@@ -56,14 +58,17 @@ class STTNDetInpaint(STTNInference):
         for y0, y1, _, _ in areas:
             # The whole batch shares this mask. Keep thin strokes when downsampling.
             mask = input_mask[y0:y1]
-            scaled_mask = cv2.resize(mask, size, interpolation=cv2.INTER_AREA)
-            scaled_mask = (scaled_mask > 0).astype(np.uint8) * 255
+            scaled_mask = resize_mask_coverage(mask, size)
             frames = [cv2.resize(frame[y0:y1], size) for frame in input_frames]
             predictions = self.inpaint(frames, [scaled_mask] * len(frames))
             core = (mask > 127).astype(np.float32)
             alpha = np.maximum(core, cv2.GaussianBlur(core, (0, 0), FEATHER_SIGMA))[:, :, None]
+            x, y, w, h = cv2.boundingRect((alpha[:, :, 0] > 0).astype(np.uint8))
+            alpha = alpha[y:y+h, x:x+w]
+            background = 1 - alpha
             for frame, prediction in zip(output, predictions, strict=True):
-                fill = cv2.resize(prediction, (width, y1-y0))
+                fill = cv2.resize(prediction, (width, y1-y0))[y:y+h, x:x+w]
                 fill = cv2.cvtColor(fill.astype(np.uint8, copy=False), cv2.COLOR_RGB2BGR)
-                frame[y0:y1] = alpha * fill + (1 - alpha) * frame[y0:y1]
+                region = frame[y0+y:y0+y+h, x:x+w]
+                region[:] = alpha * fill + background * region
         return output

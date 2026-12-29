@@ -90,6 +90,17 @@ def create_mask(size, coords_list):
 
     return mask
 
+def resize_mask_coverage(mask, size):
+    """Keep every nonzero source pixel when mapping a mask into model space."""
+    coverage = (mask > 0).astype(np.float32)
+    h, w = mask.shape
+    # OpenCV skips area averaging if either axis grows. Shrink first in that case.
+    if (w - size[0]) * (h - size[1]) < 0:
+        coverage = cv2.resize(coverage, (min(w, size[0]), min(h, size[1])), interpolation=cv2.INTER_AREA)
+    coverage = cv2.resize(coverage, size, interpolation=cv2.INTER_AREA)
+    return (coverage > 0).astype(np.uint8) * 255
+
+
 def get_band_driven_split_h(mask, frame_h, frame_w, margin, min_h=96):
     """根据 mask 非零行的纵向分布计算 STTN crop 高度（split_h）。
 
@@ -107,13 +118,12 @@ def get_band_driven_split_h(mask, frame_h, frame_w, margin, min_h=96):
     Returns:
         int split_h（保证 1 <= split_h <= frame_h）
     """
-    if mask is None or mask.size == 0 or not np.any(mask > 0):
+    row_indices = np.flatnonzero(np.any(mask, axis=tuple(range(1, mask.ndim)))) if mask is not None else []
+    if not len(row_indices):
         # 空 mask 回退到旧的比例逻辑
         if frame_h > frame_w:
             return int(frame_h * 5 / 9)
         return int(frame_w * 5 / 18)
-    rows = np.any(mask > 0, axis=tuple(i for i in range(1, mask.ndim)))
-    row_indices = np.flatnonzero(rows)
     # 相邻非零行间隔 <= margin 的合并为同一字幕带
     max_band_h = 1
     band_start = row_indices[0]
@@ -194,16 +204,16 @@ def get_inpaint_area_by_mask(W, H, h, mask):
             center_sum, top, bottom, count = center, y0, y1, 1
     groups.append((center_sum // count, top, bottom))
 
-    areas = []
+    areas = {}
     for center, top, bottom in groups:
         height = min(H, max(h, bottom - top))
         start = min(max(0, center - height // 2), H - height)
         if start > top or start + height < bottom:
             start = min(top, H - height)
-        area = (start, start + height, 0, W)
-        if area not in areas:
-            areas.append(area)
-    return areas
+        # Full-width crops with the same occupied rows would repaint the same pixels twice.
+        rows = np.flatnonzero(np.any(binary[start:start+height], axis=1))
+        areas[start + rows[0], start + rows[-1]] = (start, start + height, 0, W)
+    return list(areas.values())
 
 
 def expand_frame_ranges(frame_ranges, backward_frame_count, forward_frame_count):

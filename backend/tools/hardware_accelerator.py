@@ -1,7 +1,51 @@
 import traceback
 import importlib.util
+import sys
+from pathlib import Path
 
+import psutil
 import torch
+
+from .common_tools import cpu_thread_limit
+
+
+def available_memory(device):
+    """Usable bytes on the selected device, or None if the driver cannot report it."""
+    device = torch.device(device)
+    try:
+        if device.type == 'cuda':
+            free, _ = torch.cuda.mem_get_info(device)
+            # PyTorch can reuse its own free blocks even when the driver reports little space.
+            return free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+        if device.type not in ('cpu', 'mps'):
+            return None
+        free = psutil.virtual_memory().available
+        if sys.platform == 'linux':
+            # A container may see the host's RAM but only have a fraction of it.
+            try:
+                limit = int(Path('/sys/fs/cgroup/memory.max').read_text())
+                used = int(Path('/sys/fs/cgroup/memory.current').read_text())
+                free = min(free, max(0, limit - used))
+            except (OSError, ValueError):
+                pass
+        if device.type == 'mps':
+            free = min(free, torch.mps.recommended_max_memory() - torch.mps.current_allocated_memory())
+        return max(0, free)
+    except (AttributeError, OSError, RuntimeError, psutil.Error):
+        return None
+
+
+def memory_limited_batch(device, maximum, bytes_per_item):
+    """Reserve most headroom for weights, temporal context, and other pipeline stages."""
+    free = available_memory(device)
+    budget = free // 4 if free is not None else 256 << 20
+    return max(1, min(maximum, budget // bytes_per_item))
+
+
+def prefetch_limit(shape, batch_size):
+    height, width = shape
+    # Keep queued BGR frames below 1/32 of host headroom, including on GPU runs.
+    return memory_limited_batch('cpu', min(batch_size, 10), height * width * 3 * 8)
 
 
 class HardwareAccelerator:
@@ -26,6 +70,9 @@ class HardwareAccelerator:
         self.__device = None
 
     def initialize(self):
+        limit = cpu_thread_limit()
+        if torch.get_num_threads() > limit:
+            torch.set_num_threads(limit)
         self.check_directml_available()
         self.check_cuda_available()
         self.check_mps_available()
@@ -75,12 +122,12 @@ class HardwareAccelerator:
     def accelerator_name(self):
         if not self.__enabled:
             return "CPU"
-        if self.__dml:
-            return "DirectML"
         if self.__cuda:
             return "GPU"
         if self.__mps:
             return "MPS"
+        if self.__dml:
+            return "DirectML"
         elif len(self.__onnx_providers) > 0:
             return ", ".join(self.__onnx_providers)
         else:
@@ -107,23 +154,8 @@ class HardwareAccelerator:
 
     def get_available_vram_mb(self):
         """获取可用 GPU 显存（MB），无 GPU 返回 0"""
-        if not self.__enabled:
-            return 0
-        if self.__cuda:
-            try:
-                free_vram = torch.cuda.mem_get_info()[0]  # (free, total)
-                return free_vram / (1024 * 1024)
-            except Exception:
-                return 0
-        if self.__mps:
-            try:
-                # MPS 没有直接查询接口，使用系统内存作为参考
-                import subprocess
-                result = subprocess.run(['sysctl', '-n', 'hw.memsize'], capture_output=True, text=True)
-                total_mem = int(result.stdout.strip()) / (1024 * 1024)
-                return total_mem * 0.5  # 保守估计可用一半
-            except Exception:
-                return 0
+        if self.has_cuda() or self.has_mps():
+            return (available_memory(self.device) or 0) / (1024 * 1024)
         return 0
 
     @property
@@ -139,6 +171,10 @@ class HardwareAccelerator:
         当然SubtitleDetect放到一个独立进程去操作也是可以的
         """
         if self.__enabled:
+            if self.__cuda:
+                return torch.device("cuda:0")
+            if self.__mps:
+                return torch.device("mps")
             if self.__dml:
                 try:
                     import torch_directml
@@ -146,8 +182,4 @@ class HardwareAccelerator:
                 except:
                     traceback.print_exc()
                     self.__dml = False
-            if self.__cuda:
-                return torch.device("cuda:0")
-            if self.__mps:
-                return torch.device("mps")
         return torch.device("cpu")

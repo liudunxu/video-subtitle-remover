@@ -1250,7 +1250,7 @@ def _run_blur_cover(video_path, area, options):
 
     # Step 2: 模糊处理（优化：2 次高斯 + 羽化，省掉慢的双边滤波）
     frame_no = 0
-    feather_cache: dict[tuple[int, int], np.ndarray] = {}
+    mask = None
     with remover.video_output():
         while remover.video_cap.isOpened():
             ret, frame = remover.video_cap.read()
@@ -1271,27 +1271,24 @@ def _run_blur_cover(video_path, area, options):
                         x2_pad = min(frame.shape[1], x2 + blur_pad)
                         y1_pad = max(0, y1 - blur_pad)
                         y2_pad = min(frame.shape[0], y2 + blur_pad)
-                        roi = frame[y1_pad:y2_pad, x1_pad:x2_pad].copy()
-                        # 多次高斯模糊（OpenCV 内部用 separable filter）
+                        region = frame[y1_pad:y2_pad, x1_pad:x2_pad]
+                        roi = region
                         for _ in range(blur_passes):
                             roi = cv2.GaussianBlur(roi, (blur_kernel, blur_kernel), 0)
-                        # 羽化边缘：渐变 mask 让融合更自然
                         h, w = roi.shape[:2]
-                        cache_key = (h, w)
-                        mask = feather_cache.get(cache_key)
-                        if mask is None:
+                        if not 0 < blur_feather * 2 < min(h, w):
+                            region[:] = roi
+                            continue
+                        # Keep only the most recent size, even for long videos with moving boxes.
+                        if mask is None or mask.shape != (h, w):
                             mask = np.ones((h, w), dtype=np.float32)
-                            if 0 < blur_feather * 2 < min(h, w):
-                                mask[:blur_feather, :] *= np.linspace(0, 1, blur_feather)[:, np.newaxis]
-                                mask[-blur_feather:, :] *= np.linspace(1, 0, blur_feather)[:, np.newaxis]
-                                mask[:, :blur_feather] *= np.linspace(0, 1, blur_feather)[np.newaxis, :]
-                                mask[:, -blur_feather:] *= np.linspace(1, 0, blur_feather)[np.newaxis, :]
-                            feather_cache[cache_key] = mask
-                        roi = (
-                            roi.astype(np.float32) * mask[:, :, np.newaxis]
-                            + frame[y1_pad:y2_pad, x1_pad:x2_pad].astype(np.float32) * (1 - mask[:, :, np.newaxis])
-                        ).astype(np.uint8)
-                        frame[y1_pad:y2_pad, x1_pad:x2_pad] = roi
+                            ramp = np.linspace(0, 1, blur_feather)
+                            fall = np.linspace(1, 0, blur_feather)
+                            mask[:blur_feather] *= ramp[:, None]
+                            mask[-blur_feather:] *= fall[:, None]
+                            mask[:, :blur_feather] *= ramp
+                            mask[:, -blur_feather:] *= fall
+                        region[:] = roi * mask[:, :, None] + region * (1 - mask[:, :, None])
             remover.video_writer.write(frame)
             if remover.frame_count:
                 remover.progress_total = int(100 * frame_no / remover.frame_count)
@@ -1324,14 +1321,14 @@ def _text_trace_mask(mask_frame, target_frame, area, options):
     # 结果整个字形区域每帧都被无纹理的 telea 重填（毛玻璃观感的主因）。
     hsv = cv2.cvtColor(target_crop, cv2.COLOR_BGR2HSV)
     hue, saturation, value = cv2.split(hsv)
-    gray = cv2.cvtColor(target_crop, cv2.COLOR_BGR2GRAY)
     bright_threshold = int(options.get("post_refine_bright_threshold") or 145)
-    dark_threshold = int(options.get("post_refine_dark_threshold") or 80)
-    edge_threshold = int(options.get("post_refine_edge_threshold") or 40)
+    dark_threshold = int(options.get("post_refine_dark_threshold", 80))
+    edge_threshold = int(options.get("post_refine_edge_threshold", 40))
     white_text = (value >= bright_threshold) & (saturation <= 130)
     yellow_text = (value >= max(120, bright_threshold - 20)) & (saturation >= 55) & (hue >= 8) & (hue <= 45)
     seed_pixels = (white_text | yellow_text).astype(np.uint8) * 255
     if edge_threshold > 0:
+        gray = cv2.cvtColor(target_crop, cv2.COLOR_BGR2GRAY)
         edge_pixels = cv2.Canny(gray, edge_threshold, edge_threshold * 3)
         seed_pixels = cv2.bitwise_or(
             seed_pixels,
@@ -1342,19 +1339,17 @@ def _text_trace_mask(mask_frame, target_frame, area, options):
     outline_pixels = cv2.bitwise_and(dark_pixels, seed_neighborhood)
     text_pixels = cv2.bitwise_or(seed_pixels, outline_pixels)
 
-    component_count, labels, stats, _ = cv2.connectedComponentsWithStats(text_pixels, 8)
-    filtered = np.zeros_like(text_pixels)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(text_pixels, 8)
     crop_h, crop_w = text_pixels.shape[:2]
     max_component_area = max(40, int(crop_h * crop_w * 0.35))
-    for label in range(1, component_count):
-        x, y, w, h, area_pixels = stats[label]
-        if area_pixels < 3 or area_pixels > max_component_area:
-            continue
-        if h < 2 or w < 2 or h > crop_h * 0.9:
-            continue
-        filtered[labels == label] = 255
+    w, h, pixels = stats[:, 2:].T
+    keep = (pixels >= 3) & (pixels <= max_component_area) & (w >= 2) & (h >= 2) & (h <= crop_h * 0.9)
+    keep[0] = False  # Background
+    if not keep.any():
+        return np.zeros((height, width), np.uint8)
+    filtered = (keep.astype(np.uint8) * 255)[labels]
 
-    diff_threshold = int(options.get("post_refine_diff_threshold") or 5)
+    diff_threshold = int(options.get("post_refine_diff_threshold", 5))
     if diff_threshold > 0:
         diff = cv2.absdiff(source_crop, target_crop)
         diff_gray = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)
@@ -1452,6 +1447,8 @@ def _run_text_trace_refine(video_path, mask_source_path, area, options, progress
     # to the host's CPU count, with a bounded in-flight buffer so peak
     # memory stays at chunk_size * frame_size.
     from concurrent.futures import ThreadPoolExecutor
+    from backend.tools.common_tools import cpu_thread_limit
+    from backend.tools.hardware_accelerator import memory_limited_batch
 
     def _inpaint_one_frame(frame, mask_frame, area, options):
         """Per-frame refine: text-trace mask + cv2.inpaint + optional feather.
@@ -1498,7 +1495,7 @@ def _run_text_trace_refine(video_path, mask_source_path, area, options, progress
         mask = _text_trace_mask(mask_frame, frame, area, options)
         if cv2.countNonZero(mask) > 0:
             radius = int(options.get("post_refine_inpaint_radius") or 4)
-            feather = int(options.get("post_refine_feather") or 3)
+            feather = int(options.get("post_refine_feather", 3))
             # Inpaint only the subtitle area plus a small boundary pad instead
             # of the full frame. cv2.inpaint cost scales with image area, so
             # this is the dominant speedup for high-resolution video while
@@ -1524,15 +1521,15 @@ def _run_text_trace_refine(video_path, mask_source_path, area, options, progress
             return out, True
         return frame, False
 
-    cpu_count = os.cpu_count() or 1
-    # Reserve at least 1 core for the main loop + writer; cap to a reasonable
-    # upper bound so a 64-core box doesn't spawn 60+ threads per request.
+    cpu_count = cpu_thread_limit()
     max_workers = max(1, min(8, cpu_count - 1))
+    # Each pending task can hold source, mask source, output and temporary pixels.
+    chunk_depth = memory_limited_batch("cpu", max_workers * 2, width * height * 12)
+    max_workers = min(max_workers, chunk_depth)
     print(
         f"INFO: text_trace_refine: parallel inpaint with max_workers={max_workers} (cpu_count={cpu_count})"
     )
 
-    chunk_depth = max(max_workers * 2, 8)
     pending = []  # list of (frame_no, future) in submit order
     frame_no = 0
     last_reported = -1
@@ -1599,9 +1596,9 @@ def _run_post_verify_blur(video_path, area, options, progress_callback=None, sta
 
     性能:全帧 PaddleOCR 很慢(1 分钟 1080p 视频 60+ 秒),所以用**粗采样 +
     边界扩展**:
-      - 每 sample_every 帧(默认 5)采 1 帧跑 PaddleOCR
+      - 每 sample_every 帧(默认 5)采 1 帧跑 PaddleOCR，并补采容器标记的末帧
       - 采样帧有文字 → 在 ±boundary 帧再跑确认范围
-      - 候选帧 < threshold(默认 30% 的总帧数)才进入模糊阶段,否则跳过
+      - 候选帧占比不超过阈值（默认 85%）才进入模糊阶段，强制模式除外
         (大量残字 = STTN 整体失败,这种素材应该走其他修复路径)
 
     Returns: new video path with blur applied on residual-text frames.
@@ -1619,7 +1616,7 @@ def _run_post_verify_blur(video_path, area, options, progress_callback=None, sta
     # 50%+ frames legitimately have residual. 0.85 keeps an upper
     # bound only for the pathological "PaddleOCR sees text everywhere"
     # case (e.g. OCR melted down on a noisy background).
-    max_ratio = float(options.get("post_verify_blur_max_ratio") or 0.85)
+    max_ratio = float(options.get("post_verify_blur_max_ratio", 0.85))
     force = bool(options.get("post_verify_blur_force", False))
     # 51 -> 81 -> 121: 单次高斯还能透出字幕轮廓,加大 kernel + 多次叠加
     # 才能把字形彻底糊成一团色块。3 次 121×121 高斯叠加 ≈ 一次 ~210×210
@@ -1666,7 +1663,7 @@ def _run_post_verify_blur(video_path, area, options, progress_callback=None, sta
         ay_min, ay_max, ax_min, ax_max = 0, height, 0, width
     ay_min = max(0, ay_min); ay_max = min(height, ay_max)
     ax_min = max(0, ax_min); ax_max = min(width, ax_max)
-    if ay_min >= ay_max or ax_min >= ax_max:
+    if ay_min >= ay_max or ax_min >= ax_max or (not force and max_ratio == 0):
         src_cap.release()
         return Path(video_path)
     print(
@@ -1695,50 +1692,45 @@ def _run_post_verify_blur(video_path, area, options, progress_callback=None, sta
     # 坐标），传 sub_area=area 会把所有检测框错杀（crop 局部坐标几乎必然
     # 落在全帧 area 之外）。检测本来就在 crop 内跑，下游 blur 也会钳回
     # area 内，无需检测器再过滤一次。
-    detector = SubtitleDetect(str(video_path), sub_area=None, **det_args)
+    detector = SubtitleDetect(str(video_path), sub_area=None, ocr_sample_step=sample_every, **det_args)
 
-    # Phase 1: coarse sample — find candidate frame ranges
-    _report(0.0, "ocr_sampling")
-    sampled_hits = []  # list of frame_no (1-based) where sampled frame had text
-    sampled_coords = {}  # frame_no -> list of (xmin, xmax, ymin, ymax) in crop space
-    frame_no = 0
-    while True:
-        ret, frame = src_cap.read()
-        if not ret or frame is None:
-            break
-        frame_no += 1
-        if (frame_no - 1) % sample_every != 0:
-            continue
+    def detect(frame):
         crop = frame[ay_min:ay_max, ax_min:ax_max]
-        if crop.size == 0:
-            continue
+        if not crop.size:
+            return []
         try:
             coords = detector.detect_subtitle(crop)
         except Exception:
-            continue
-        # `detect_subtitle` returns a list of (xmin, xmax, ymin, ymax)
-        # tuples already in crop-local pixel space — no further
-        # `get_coordinates` conversion needed.
-        # Validity-only filter. The earlier 50%-of-crop sanity check
-        # was based on the wrong assumption that get_coordinates()
-        # returns un-rescaled bbox coords — PaddleOCR's text_detector
-        # already maps boxes back to input-image pixel space, so the
-        # coords ARE crop-local. The 50% guard then wrongly dropped
-        # real single-line subtitles that happen to span > 50% of
-        # crop_w/crop_h (common when the user draws a tight sub_area).
-        coords = [
-            (xmin, xmax, ymin, ymax)
-            for (xmin, xmax, ymin, ymax) in coords
-            if 0 <= xmin < xmax and 0 <= ymin < ymax
-        ]
-        if coords:
-            sampled_hits.append(frame_no)
-            sampled_coords[frame_no] = coords
-        if frame_no % 20 == 0:
-            _report(50.0 * frame_no / frame_count, "ocr_sampling")
+            return None  # Retry failures if a nearby sample hits.
+        return [(x0, x1, y0, y1) for x0, x1, y0, y1 in coords if 0 <= x0 < x1 and 0 <= y0 < y1]
+
+    # Phase 1: keep successful samples, including empty results.
+    _report(0.0, "ocr_sampling")
+    sampled_hits = []
+    sampled_coords = {}
+    sampled_count = 0
+    frame_no = 0
+    try:
+        while src_cap.grab():
+            frame_no += 1
+            if frame_no % 20 == 0:
+                _report(50.0 * min(frame_no, frame_count) / frame_count, "ocr_sampling")
+            if (frame_no - 1) % sample_every and frame_no != frame_count:
+                continue
+            ok, frame = src_cap.retrieve()
+            if not ok or frame is None:
+                raise RuntimeError(f"Failed to retrieve verification frame {frame_no}")
+            sampled_count += 1
+            coords = detect(frame)
+            if coords is not None:
+                sampled_coords[frame_no] = coords
+            if coords:
+                sampled_hits.append(frame_no)
+    finally:
+        src_cap.release()
+    frame_count = frame_no
 
     # Summary diagnostic: total sampled frames, total hits, ratio
-    sampled_count = (frame_count + sample_every - 1) // sample_every
     print(
         f"DEBUG: post_verify_blur Phase 1 summary: "
         f"sampled={sampled_count}, hits={len(sampled_hits)}, "
@@ -1746,16 +1738,14 @@ def _run_post_verify_blur(video_path, area, options, progress_callback=None, sta
     )
 
     if not sampled_hits:
-        src_cap.release()
         print("INFO: post_verify_blur: no residual text detected, skipping blur")
         return Path(video_path)
 
     # Phase 2: expand each hit ± boundary frames
     candidate_set = set()
     for hit in sampled_hits:
-        for f in range(max(1, hit - boundary), min(frame_count, hit + boundary + 1)):
-            candidate_set.add(f)
-    if not force and len(candidate_set) > max_ratio * frame_count:
+        candidate_set.update(range(max(1, hit - boundary), min(frame_count, hit + boundary) + 1))
+    if not force and len(candidate_set) / frame_count > max_ratio:
         # Too many candidate frames — likely a global STTN failure, not
         # edge cases. Skip and let the user re-run with stronger params.
         # 'force' bypasses this guard for users who want to see what the
@@ -1767,12 +1757,10 @@ def _run_post_verify_blur(video_path, area, options, progress_callback=None, sta
             "skipping (likely a global inpaint failure, not a residual edge case). "
             "Set post_verify_blur_force=True to bypass."
         )
-        src_cap.release()
         return Path(video_path)
 
     # Phase 3: re-read the full video, blur only candidate frames on their
     # detected bbox regions.
-    src_cap.release()
     src_cap = cv2.VideoCapture(str(video_path))
     output_path = Path(video_path).with_name(Path(video_path).stem + "_verified_blur.mp4")
     frame_no = 0
@@ -1785,23 +1773,9 @@ def _run_post_verify_blur(video_path, area, options, progress_callback=None, sta
             frame_no += 1
             changed = False
             if frame_no in candidate_set:
-                # Use cached Phase 1 coords for sampled hit frames — skip
-                # redundant PaddleOCR detection (saves ~20ms/frame on GPU).
-                if frame_no in sampled_coords:
-                    coords = sampled_coords[frame_no]
-                else:
-                    crop = frame[ay_min:ay_max, ax_min:ax_max]
-                    try:
-                        coords = detector.detect_subtitle(crop)
-                    except Exception:
-                        coords = []
-                    # Validity-only filter. See Phase 1 comment for why the
-                    # earlier 50%-of-crop sanity check was wrong.
-                    coords = [
-                        (xmin, xmax, ymin, ymax)
-                        for (xmin, xmax, ymin, ymax) in coords
-                        if 0 <= xmin < xmax and 0 <= ymin < ymax
-                    ]
+                coords = sampled_coords.get(frame_no)
+                if coords is None:
+                    coords = detect(frame) or []
                 # Aggregate area floor: drop frames whose total bbox area
                 # is below a "this is just noise" threshold. 2% balances:
                 # - real residual subtitles easily clear it (typical
@@ -1864,6 +1838,8 @@ def _run_post_verify_blur(video_path, area, options, progress_callback=None, sta
             write(frame, changed)
             if frame_no % 30 == 0:
                 _report(50.0 + 50.0 * frame_no / frame_count, "ocr_blurring")
+        if frame_no != frame_count:
+            raise RuntimeError("Frame count changed during verification")
     _report(100.0, "ocr_done")
     return output_path if blurred_count else Path(video_path)
 
@@ -1895,21 +1871,8 @@ def _run_post_verify_blur(video_path, area, options, progress_callback=None, sta
 def _residual_text_mask(crop_bgr, options):
     """Return a binary mask of residual text-like pixels inside `crop_bgr`.
 
-    Four signals ORed together:
-      A. White text   — V >= residual_bright_threshold AND S <= 130.
-      B. Yellow text  — V in [110..230], S >= 60, H in [8, 45].
-      C. Colorful text — S >= 60 AND V in [80, 230]. Catches blue (H≈100),
-         red (H≈0/180), green (H≈60), purple (H≈130), cyan, etc. that
-         signals A/B miss entirely.
-      D. Dark glyphs / outlines — V in [40..140] AND S <= 90, only counted
-         if at least one A/B/C neighbor exists in a 7x7 ellipse. This
-         catches the dark fill or stroke that surrounds a colorful/white
-         subtitle when STTN's main pass left a hollow ghost (very common
-         in real-shot drama / 1080p SD material).
-
-    Each candidate pixel is then ANDed with a 5x5 ellipse neighborhood of
-    itself to suppress stray bright texture that happens to match HSV but
-    isn't text.
+    Keep text-colored components and nearby dark outlines, dropping isolated
+    noise, large backgrounds and flat horizontal strips.
     """
     import cv2
     import numpy as np
@@ -1942,76 +1905,35 @@ def _residual_text_mask(crop_bgr, options):
     dark_v_min = 40
     dark_v_max = 120
     dark_s_max = 80
-    text_signal = (white_mask | yellow_mask | colorful_mask)
-    # Two neighborhoods — the 7x7 ellipse catches dark pixels *around* a
-    # glyph, and the vertical-strip dilation catches dark pixels sitting
-    # directly above/below a glyph (top/bottom edge shadow or stroke that
-    # the symmetric nbhd can miss when the glyph is already too thin to
-    # register horizontally).
+    text_signal = (white_mask | yellow_mask | colorful_mask).astype(np.uint8)
+    if not cv2.countNonZero(text_signal):
+        return text_signal
+
     nbhd_radius = int(options.get("residual_dark_nbhd_radius", 7))
-    text_nbhd_2d = cv2.dilate(
-        text_signal.astype(np.uint8),
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (nbhd_radius, nbhd_radius)),
-    )
-    vertical_strip_px = int(options.get("residual_dark_vertical_strip_px", 8))
-    text_above_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 1 + vertical_strip_px))
-    text_signal_uint8 = text_signal.astype(np.uint8)
-    text_above_dilated = cv2.dilate(text_signal_uint8, text_above_kernel, iterations=1)
-    # Shift UP by vertical_strip_px so the "is there a text-color pixel
-    # ABOVE me in the same column?" check works on the dark-glyph mask
-    # below.
-    text_above = np.zeros_like(text_above_dilated)
-    text_below = np.zeros_like(text_above_dilated)
-    if vertical_strip_px < text_above.shape[0]:
-        text_above[: text_above.shape[0] - vertical_strip_px] = text_above_dilated[vertical_strip_px:]
-        text_below[vertical_strip_px:] = text_above_dilated[: text_above.shape[0] - vertical_strip_px]
-    dark_glyph = (
-        (v_ch >= dark_v_min) & (v_ch <= dark_v_max)
-        & (s_ch <= dark_s_max)
-    )
-    # A dark pixel is residual if EITHER it sits in a 7x7 neighborhood of
-    # a text-color pixel (existing rule, catches outlines on the sides) OR
-    # it sits directly above/below a text-color pixel in the same column
-    # within the configured strip. This catches upper and lower subtitle
-    # fringes.
-    dark_mask = (dark_glyph & ((text_nbhd_2d > 0) | (text_above > 0) | (text_below > 0))).astype(np.uint8) * 255
+    if nbhd_radius:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (nbhd_radius, nbhd_radius))
+        nearby = cv2.dilate(text_signal, kernel)
+    else:
+        nearby = np.zeros_like(text_signal)
+    strip = int(options.get("residual_dark_vertical_strip_px", 8))
+    if 0 < strip < text_signal.shape[0]:
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 1 + strip))
+        vertical = cv2.dilate(text_signal, kernel)
+        nearby[:-strip] |= vertical[strip:]
+        nearby[strip:] |= vertical[:-strip]
+    dark_glyph = (v_ch >= dark_v_min) & (v_ch <= dark_v_max) & (s_ch <= dark_s_max)
+    raw = text_signal | (dark_glyph & nearby)
 
-    raw = ((white_mask | yellow_mask | colorful_mask).astype(np.uint8) * 255) | dark_mask
-    if int(raw.sum()) == 0:
-        return raw
-
-    # Require at least one text-like neighbor (5x5 ellipse) — kills isolated
-    # bright/dark texture that happens to match HSV but isn't text.
-    nbhd = cv2.dilate(raw, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-    raw = cv2.bitwise_and(raw, nbhd)
-    if int(raw.sum()) == 0:
-        return raw
-
-    # Connected-components filter: drop tiny noise (<3 px) and huge blobs
-    # (likely a bright background region, not a glyph). max_blob raised
-    # to 0.45 of crop so a half-line of residual subtitle is NOT thrown out
-    # as "background" — the previous 0.25 cap silently dropped exactly the
-    # badcase the user is reporting.
-    n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(raw, 8)
-    filtered = np.zeros_like(raw)
-    crop_h, crop_w = raw.shape[:2]
-    # Keep blobs that look like glyphs: small-to-medium area, non-trivial
-    # width and height, and not taller than most of the crop. Drop huge
-    # blobs that are almost certainly background/texture, not residual text.
-    max_blob_ratio = 0.15
-    max_blob = max(60, int(crop_h * crop_w * max_blob_ratio))
-    for label in range(1, n_labels):
-        x, y, w, h, area = stats[label]
-        if area < 8 or area > max_blob:
-            continue
-        if w < 3 or h < 3 or h > crop_h * 0.75:
-            continue
-        # Reject very wide flat blobs that are more likely strip/texture
-        # than text (e.g. a horizontal light band).
-        if w > 8 * max(h, 1):
-            continue
-        filtered[labels == label] = 255
-    return filtered
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(raw, 8)
+    crop_h, crop_w = raw.shape
+    max_blob = max(60, int(crop_h * crop_w * 0.15))
+    w, h, pixels = stats[:, 2:].T
+    keep = ((pixels >= 8) & (pixels <= max_blob) & (w >= 3) & (h >= 3)
+            & (h <= crop_h * 0.75) & (w <= 8 * h))
+    keep[0] = False
+    if not keep.any():
+        return np.zeros_like(raw)
+    return (keep.astype(np.uint8) * 255)[labels]
 
 
 def _run_residual_cleanup(input_video_path, output_video_path, area, options, progress_callback=None, start_percent=70.0, end_percent=95.0):
@@ -2032,7 +1954,6 @@ def _run_residual_cleanup(input_video_path, output_video_path, area, options, pr
     """
     _patch_numpy_compat()
     import cv2
-    import numpy as np
 
     src_cap = cv2.VideoCapture(str(input_video_path))
     if not src_cap.isOpened():
@@ -2129,21 +2050,6 @@ def _run_residual_cleanup(input_video_path, output_video_path, area, options, pr
             if crop.size == 0:
                 write(frame)
             else:
-                # Fast pre-check: if the crop has no bright or colorful
-                # pixels at all, skip the expensive _residual_text_mask
-                # computation (morphology + connectedComponents). This is
-                # the same optimization used in _inpaint_one_frame and
-                # makes residual_cleanup nearly free for clean frames.
-                if crop.size > 32 * 32:
-                    _hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-                    _v = _hsv[:, :, 2]
-                    _s = _hsv[:, :, 1]
-                    bright_thr = int(options.get("residual_bright_threshold", 130))
-                    _has_bright = np.any((_v >= bright_thr) & (_s <= 130))
-                    _has_colorful = np.any((_s >= 60) & (_v >= 80) & (_v <= 230))
-                    if not _has_bright and not _has_colorful:
-                        write(frame)
-                        continue
                 residual = _residual_text_mask(crop, options)
                 # Vertical close: if the residual has a 1-3 px gap between
                 # the top-edge shadow band and the glyph body, fill it so
@@ -2172,17 +2078,13 @@ def _run_residual_cleanup(input_video_path, output_video_path, area, options, pr
                         # anti-aliased fringe above and below each
                         # detected text pixel (the symmetric dilate alone
                         # doesn't reach far enough on the top/bottom).
-                        if v_extra_kernel is not None and v_extra_px > 0:
-                            vert = cv2.dilate(residual, v_extra_kernel, iterations=1)
-                            if v_extra_px < vert.shape[0]:
-                                top_ext = np.zeros_like(vert)
-                                top_ext[: vert.shape[0] - v_extra_px] = vert[v_extra_px:]
-                                mask_for_inpaint = cv2.bitwise_or(mask_for_inpaint, top_ext)
-                                bottom_ext = np.zeros_like(vert)
-                                bottom_ext[v_extra_px:] = vert[: vert.shape[0] - v_extra_px]
-                                mask_for_inpaint = cv2.bitwise_or(mask_for_inpaint, bottom_ext)
+                        if v_extra_kernel is not None and v_extra_px < crop_h:
+                            vert = cv2.dilate(residual, v_extra_kernel)
+                            mask_for_inpaint[:-v_extra_px] |= vert[v_extra_px:]
+                            mask_for_inpaint[v_extra_px:] |= vert[:-v_extra_px]
                         inpainted = cv2.inpaint(inpainted, mask_for_inpaint, inpaint_radius, cv2.INPAINT_NS)
-                        residual = _residual_text_mask(inpainted, options)
+                        if passes_for_this_frame < max_passes:
+                            residual = _residual_text_mask(inpainted, options)
                     if passes_for_this_frame > passes_used:
                         passes_used = passes_for_this_frame
                     # Write the inpainted crop back into the full frame —
@@ -3203,7 +3105,7 @@ def _run_subtitle_area_detection(video_path, area, options):
         # sub_area=area 会把检测框全部错杀。区域过滤改为在下方还原到全帧
         # 坐标后按 bbox_min_inside_ratio 在 API 层执行。
         detector = SubtitleDetect(
-            str(video_path), sub_area=None,
+            str(video_path), sub_area=None, ocr_sample_step=1,
             det_db_thresh=det_db_thresh, det_db_box_thresh=det_db_box_thresh,
             det_limit_side_len=det_limit_side_len,
         )
@@ -3211,48 +3113,35 @@ def _run_subtitle_area_detection(video_path, area, options):
         boxes = []
         frames_sampled = []
 
-        if frame_numbers:
-            for frame_no in frame_numbers:
-                video_cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, frame_no - 1))
-                ret, frame = video_cap.read()
-                if not ret:
+        next_frame = 1
+        hit_frames = 0
+        for frame_no in frame_numbers or range(1, sample_count + 1):
+            if frame_no != next_frame:
+                video_cap.set(cv2.CAP_PROP_POS_FRAMES, frame_no - 1)
+            ret, frame = video_cap.read()
+            if not ret:
+                if not frame_numbers:
+                    break
+                next_frame = None
+                continue
+            next_frame = frame_no + 1
+            frames_sampled.append(frame_no)
+            if width <= 0 or height <= 0:
+                height, width = frame.shape[:2]
+            x0, y0, x1, y1 = _detection_roi(frame, width, height, area, effective_options)
+            coords = _detect_subtitle_on_frame(detector, frame[y0:y1, x0:x1], width, height,
+                                               detect_max_edge, ocr_bbox_y_pad, x0, y0)
+            for coord in coords:
+                box = _box_from_coords(frame_no, coord, width, height)
+                if not _box_meets_inside_ratio(box, area, min_inside_ratio):
                     continue
-                frames_sampled.append(frame_no)
-                if width <= 0 or height <= 0:
-                    height, width = frame.shape[:2]
-                roi_x1, roi_y1, roi_x2, roi_y2 = _detection_roi(frame, width, height, area, effective_options)
-                detect_frame = frame[roi_y1:roi_y2, roi_x1:roi_x2]
-                for coord in _detect_subtitle_on_frame(detector, detect_frame, width, height, detect_max_edge, ocr_bbox_y_pad, roi_x1, roi_y1):
-                    box = _box_from_coords(frame_no, coord, width, height)
-                    if not _box_meets_inside_ratio(box, area, min_inside_ratio):
-                        continue
-                    box = _clamp_box_to_area(box, area)
-                    if box["width"] <= 1 or box["height"] <= 1 or not _box_in_area(box, area):
-                        continue
-                    boxes.append(box)
-                if early_stop_hit_frames > 0 and len({box["frame"] for box in boxes}) >= early_stop_hit_frames:
-                    break
-        else:
-            current_frame = 0
-            while video_cap.isOpened() and len(frames_sampled) < sample_count:
-                ret, frame = video_cap.read()
-                if not ret:
-                    break
-                current_frame += 1
-                frames_sampled.append(current_frame)
-                if width <= 0 or height <= 0:
-                    height, width = frame.shape[:2]
-                roi_x1, roi_y1, roi_x2, roi_y2 = _detection_roi(frame, width, height, area, effective_options)
-                detect_frame = frame[roi_y1:roi_y2, roi_x1:roi_x2]
-                for coord in _detect_subtitle_on_frame(detector, detect_frame, width, height, detect_max_edge, ocr_bbox_y_pad, roi_x1, roi_y1):
-                    box = _box_from_coords(current_frame, coord, width, height)
-                    if not _box_meets_inside_ratio(box, area, min_inside_ratio):
-                        continue
-                    box = _clamp_box_to_area(box, area)
-                    if box["width"] <= 1 or box["height"] <= 1 or not _box_in_area(box, area):
-                        continue
-                    boxes.append(box)
-                if early_stop_hit_frames > 0 and len({box["frame"] for box in boxes}) >= early_stop_hit_frames:
+                box = _clamp_box_to_area(box, area)
+                if box["width"] <= 1 or box["height"] <= 1 or not _box_in_area(box, area):
+                    continue
+                boxes.append(box)
+            if boxes and boxes[-1]["frame"] == frame_no:
+                hit_frames += 1
+                if early_stop_hit_frames and hit_frames >= early_stop_hit_frames:
                     break
     finally:
         video_cap.release()

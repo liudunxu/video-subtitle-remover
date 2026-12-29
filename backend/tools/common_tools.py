@@ -27,6 +27,34 @@ image_extensions = {
 }
 
 
+# Paddle sets OMP_NUM_THREADS=1 on import if the user didn't specify it.
+_USER_OMP_THREADS = os.getenv("OMP_NUM_THREADS")
+
+
+def cpu_thread_limit():
+    threads = os.cpu_count() or 1
+    try:
+        threads = min(threads, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        pass
+    if sys.platform == "linux":
+        try:
+            quota, period = map(int, Path("/sys/fs/cgroup/cpu.max").read_text().split())
+            if quota > 0 and period > 0:
+                threads = min(threads, (quota + period - 1) // period)
+        except (OSError, ValueError):
+            pass  # Missing or unlimited ("max") quota.
+    for value in (_USER_OMP_THREADS, os.getenv("OMP_THREAD_LIMIT"), os.getenv("MKL_NUM_THREADS")):
+        if value:
+            try:
+                limit = int(value.split(",")[0])
+            except ValueError:
+                continue
+            if limit > 0:
+                threads = min(threads, limit)
+    return max(1, threads)
+
+
 def is_video_file(filename):
     return os.path.splitext(filename)[-1].lower() in video_extensions
 

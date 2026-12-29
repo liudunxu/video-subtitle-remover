@@ -284,6 +284,7 @@ class RecurrentFlowCompleteNet(nn.Module):
         x = self.downsample(inputs)
 
         feat_e1 = self.encoder1(x)
+        del x
         feat_e2 = self.encoder2(feat_e1)  # b c t h w
         feat_mid = self.mid_dilation(feat_e2)  # b c t h w
         feat_mid = feat_mid.permute(0, 2, 1, 3, 4)  # b t c h w
@@ -294,9 +295,6 @@ class RecurrentFlowCompleteNet(nn.Module):
         _, c, _, h_f, w_f = feat_e1.shape
         feat_e1 = feat_e1.permute(0, 2, 1, 3, 4).contiguous().view(-1, c, h_f, w_f)  # b*t c h w
         feat_d2 = self.decoder2(feat_prop) + feat_e1
-
-        _, c, _, h_f, w_f = x.shape
-        x = x.permute(0, 2, 1, 3, 4).contiguous().view(-1, c, h_f, w_f)  # b*t c h w
 
         feat_d1 = self.decoder1(feat_d2)
 
