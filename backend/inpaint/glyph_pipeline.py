@@ -6,10 +6,11 @@ frame numbers, subtitle coordinates, or monkey patches belong here.
 """
 import hashlib
 import json
+import operator
 import shutil
 import tempfile
 from bisect import bisect_left
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import cv2
@@ -32,22 +33,49 @@ from backend.tools.glyph_context import (
 )
 
 
-def _read_frames(path):
+def _read_frames(path, needed=None):
+    """Keep sequential frame numbers, skipping BGR conversion for unused frames."""
     cap = cv2.VideoCapture(str(path))
     try:
+        index = 0
         while True:
-            ok, frame = cap.read()
+            if needed is not None and not needed(index):
+                ok, frame = cap.grab(), None
+            else:
+                ok, frame = cap.read()
             if not ok:
                 break
             yield frame
+            index += 1
     finally:
         cap.release()
 
 
-def _disk_map(stack, path, shape, mode='w+'):
-    result = np.memmap(path, mode=mode, dtype=np.uint8, shape=shape)
-    stack.callback(result._mmap.close)
-    return result
+class _PackedMasks:
+    """One bit per pixel on disk. Reads return standalone 0/255 frames."""
+
+    def __init__(self, stack, path, shape, mode='w+'):
+        self.shape = shape
+        self.pixels = shape[1] * shape[2]
+        size = (self.pixels + 7) // 8
+        if mode == 'r+' and path.stat().st_size != shape[0] * size:
+            raise RuntimeError('Incomplete raw glyph masks')
+        self.data = np.memmap(path, mode=mode, dtype=np.uint8, shape=(shape[0], size))
+        stack.callback(self.close)
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, i):
+        frame = np.unpackbits(self.data[operator.index(i)], count=self.pixels)
+        frame *= 255
+        return frame.reshape(self.shape[1:])
+
+    def __setitem__(self, i, mask):
+        self.data[operator.index(i)] = mask if np.isscalar(mask) else np.packbits(mask)
+
+    def close(self):
+        self.data = None
 
 
 def _mask_hash(masks):
@@ -71,13 +99,29 @@ def _accepted_boxes(coords, detector, area, band, width):
     return accepted
 
 
+def _isolated_strokes(left, middle, right, area):
+    """Gate OCR on bright, dark-edged pixels absent from both empty samples."""
+    y0, y1, x0, x1 = area
+    region = np.s_[y0:y1, x0:x1]
+    crop = middle[region]
+    strokes = cv2.inRange(crop, (200, 200, 200), (255, 255, 255))
+    if not cv2.countNonZero(strokes):
+        return None
+    dark = cv2.inRange(crop, (0, 0, 0), (99, 99, 99))
+    strokes &= cv2.dilate(dark, np.ones((5, 5), np.uint8))
+    for neighbor in (left, right):
+        strokes &= cv2.inRange(neighbor[region], (0, 0, 0), (164, 164, 164))
+    return strokes if cv2.countNonZero(strokes) >= 8 else None
+
+
 def _scan(video_path, detector, area, band, step, raw_path, progress, expected_count, local_audit=None):
     """Detect alternate frames; inspect intervening frames at layout/cut changes."""
     by0, by1 = band
     boxes, cuts, cache = [], [0], {}
-    previous = previous_thumb = None
+    left = previous = previous_thumb = None
     detected_count = 0
     local_frames, trigger_frames = set(), []
+    isolated = dict(frames=[], confirmed_frames=[], ocr_calls=0)
     local_area = (area[0]-by0, area[1]-by0, area[2], area[3])
     overlap_mode = False
 
@@ -111,9 +155,26 @@ def _scan(video_path, detector, area, band, step, raw_path, progress, expected_c
         boxes.append(lines)
         crop = frame[by0:by1]
         mask = outlined_local_mask(crop, lines, local_area) if index in local_frames else glyph_mask(crop, lines)
-        output.write(mask)
+        output.write(np.packbits(mask))
 
-    with raw_path.open('wb') as output:
+    def probe_isolated(index, strokes, pending):
+        crop = previous[by0:by1]
+        isolated['frames'].append(index)
+        isolated['ocr_calls'] += 1
+        coords = detector.detect_subtitle(crop)
+        lines = merge_line_boxes(_accepted_boxes(coords, detector, area, band, crop.shape[1]))
+        ay0, ay1, ax0, ax1 = local_area
+        found = [[x0, x1, y0, y1] for x0, x1, y0, y1 in lines
+                 if ax0 <= x0 < x1 <= ax1 and ay0 <= y0 < y1 <= ay1
+                 and cv2.countNonZero(strokes[y0-ay0:y1-ay0, x0-ax0:x1-ax0]) >= 8]
+        if found:
+            mask = outlined_local_mask(crop, found, local_area)[ay0:ay1, ax0:ax1]
+            if mask.any():
+                # Stage only confirmed bits, never a box or a temporal anchor.
+                pending.write(np.packbits(mask))
+                isolated['confirmed_frames'].append(index)
+
+    with raw_path.open('wb') as output, raw_path.with_suffix('.bits').open('wb') as pending:
         count = 0
         for i, frame in enumerate(_read_frames(video_path)):
             thumb = cv2.resize(frame, (96, 54)).astype(np.int16)
@@ -132,11 +193,16 @@ def _scan(video_path, detector, area, band, step, raw_path, progress, expected_c
                 # and layout; otherwise actually run OCR rather than bridging it.
                 if not cut and not overlap_mode and not previous_overlap and sampled and same_layout(cache.get(i-2, []), current_boxes):
                     candidates = sorted(set(tuple(b) for b in cache.get(i-2, [])+current_boxes))
+                    if not candidates:
+                        strokes = _isolated_strokes(left, previous, frame, area)
+                        if strokes is not None:
+                            probe_isolated(i-1, strokes, pending)
                 else:
                     candidates = detect(i-1, previous, previous_overlap or (overlap_mode and not cut))
                 emit(i-1, previous, candidates, output)
             if sampled:
                 emit(i, frame, current_boxes, output)
+            left = previous if not sampled else None
             previous, previous_thumb = frame, thumb
             # Only neighboring OCR samples are needed for interpolation.
             cache = {k: v for k, v in cache.items() if k >= i-1}
@@ -152,7 +218,9 @@ def _scan(video_path, detector, area, band, step, raw_path, progress, expected_c
     cuts.append(count)
     if local_audit is not None:
         local_audit.update(frames=sorted(local_frames), trigger_frames=trigger_frames)
-    return boxes, list(zip(cuts, cuts[1:])), detected_count
+        if isolated['ocr_calls']:
+            local_audit['isolated_ocr'] = isolated
+    return boxes, list(zip(cuts, cuts[1:])), detected_count + isolated['ocr_calls']
 
 
 def _retry_narrow_lines(video_path, boxes, shots, raw, detector, area, band, height, fps, progress):
@@ -181,7 +249,7 @@ def _retry_narrow_lines(video_path, boxes, shots, raw, detector, area, band, hei
     anchors = {}
     last_anchor = max(candidates)
     last_decoded = -1
-    frames = _read_frames(video_path)
+    frames = _read_frames(video_path, candidates.__contains__)
     try:
         for i, frame in enumerate(frames):
             last_decoded = i
@@ -206,7 +274,7 @@ def _retry_narrow_lines(video_path, boxes, shots, raw, detector, area, band, hei
     last_confirmed = None
     last_target = max(g['bounds'][1]-1 for g in groups.values())
     last_decoded = -1
-    frames = _read_frames(video_path)
+    frames = _read_frames(video_path, lambda i: i not in normal)
     try:
         for i, frame in enumerate(frames):
             last_decoded = i
@@ -266,7 +334,7 @@ def _recover_local_gaps(video_path, boxes, shots, raw, area, band, local_frames,
     recovered = []
     last_target = max(targets)
     last_decoded = -1
-    frames = _read_frames(video_path)
+    frames = _read_frames(video_path, targets.__contains__)
     try:
         for i, frame in enumerate(frames):
             last_decoded = i
@@ -295,7 +363,7 @@ def _retry_shrunk_lines(video_path, boxes, shots, raw, detector, area, band, pro
     retried, updated = [], []
     if not targets:
         return dict(frames=retried, updated_frames=updated)
-    frames = _read_frames(video_path)
+    frames = _read_frames(video_path, targets.__contains__)
     try:
         for i, frame in enumerate(frames):
             if i not in targets:
@@ -330,17 +398,18 @@ def _retry_shrunk_lines(video_path, boxes, shots, raw, detector, area, band, pro
 def _retry_short_lines(video_path, boxes, shots, raw, detector, area, band, height, fps, excluded, progress):
     local_area = (area[0]-band[0], area[1]-band[0], area[2], area[3])
     targets = short_text_regions(boxes, shots, local_area, height, fps, excluded)
-    audit = dict(frames=[], updated_frames=[], regions={}, region_coordinate_space='ocr_band_yxyx')
+    audit = dict(frames=[], updated_frames=[], regions={}, ocr_calls=0, region_coordinate_space='ocr_band_yxyx')
     if not targets:
         return audit
-    frames = _read_frames(video_path)
+    frames = _read_frames(video_path, targets.__contains__)
     last_decoded = -1
     last_target = max(targets)
     try:
         for i, frame in enumerate(frames):
             last_decoded = i
             if i in targets:
-                detected, extra = short_text_mask(frame[band[0]:band[1]], detector, targets[i])
+                detected, extra, calls = short_text_mask(frame[band[0]:band[1]], detector, targets[i])
+                audit['ocr_calls'] += calls
                 audit['frames'].append(i)
                 audit['regions'][i] = targets[i]
                 if np.any((extra > 0) & (raw[i] == 0)):
@@ -368,7 +437,7 @@ def _supplement_bilingual_rows(video_path, masks, boxes, shots, detector, area, 
     if not targets:
         return audit
     last_target, last_decoded = max(targets), -1
-    frames = _read_frames(video_path)
+    frames = _read_frames(video_path, targets.__contains__)
     try:
         for i, frame in enumerate(frames):
             last_decoded = i
@@ -415,7 +484,7 @@ def _supplement_outline_rows(video_path, masks, detector, area, band, overlap_fr
         return audit
     local_area = (area[0]-band[0], area[1]-band[0], area[2], area[3])
     last_target, last_decoded = max(overlap_frames), -1
-    frames = _read_frames(video_path)
+    frames = _read_frames(video_path, overlap_frames.__contains__)
     try:
         for i, frame in enumerate(frames):
             last_decoded = i
@@ -477,19 +546,21 @@ def _make_model(mode, options):
     return model, str(device)
 
 
-def _infer(video_path, masks, jobs, band_y, options, folder, progress, local_frames=(), clean_candidates=()):
+def _infer(video_path, masks, jobs, band_y, options, progress, local_frames=(), clean_candidates=()):
     model, device = _make_model(options['mode'], options)
     # Frame seeking is not exact for every MP4 (including files with a nonzero
     # start timestamp). OCR/render decode sequentially, so inference must use
     # the same frame numbering. Cache only resized overlapping window frames.
-    source_frames = _read_frames(video_path)
+    start = 0
+    source_frames = _read_frames(video_path, lambda i: i >= start)
     next_frame = 0
     cached = {}
-    records = []
     try:
         for number, job in enumerate(jobs):
+            start = job['start']
+            progress(options['mode'], 45+53*start/len(masks), f'chunk={number+1}/{len(jobs)}')
             y0, y1 = job['crop_y']
-            cached = {i: value for i, value in cached.items() if i >= job['start']}
+            cached = {i: value for i, value in cached.items() if i >= start}
             frames, small_masks = [], []
             for i in range(job['start'], job['stop']):
                 if i not in cached:
@@ -501,13 +572,13 @@ def _infer(video_path, masks, jobs, band_y, options, folder, progress, local_fra
                             next_frame += 1
                     except StopIteration as exc:
                         raise RuntimeError(f'Decode failed in inference at frame {i}') from exc
-                    cached[i] = ((y0, y1), cv2.resize(frame[y0:y1], (432, 240)))
-                crop, resized = cached[i]
+                    mask = masks[i][y0-band_y:y1-band_y]
+                    cached[i] = ((y0, y1), cv2.resize(frame[y0:y1], (432, 240)), resize_model_mask(mask))
+                crop, resized, small_mask = cached[i]
                 if crop != (y0, y1):
                     raise RuntimeError('Overlapping windows have different crops')
                 frames.append(resized)
-                mask = masks[i, y0-band_y:y1-band_y]
-                small_masks.append(resize_model_mask(mask))
+                small_masks.append(small_mask)
             frame_hash = _mask_hash(frames)
             mask_hash = _mask_hash(small_masks)
             reference, reference_audit = None, []
@@ -531,6 +602,7 @@ def _infer(video_path, masks, jobs, band_y, options, folder, progress, local_fra
                     if len(result) != (2 if single else b-a):
                         raise RuntimeError('Model returned incomplete segment predictions')
                     predictions.extend(result[:b-a])
+                    del result
             elif reference is None:
                 predictions = model.inpaint(frames, small_masks)
             else:
@@ -545,70 +617,71 @@ def _infer(video_path, masks, jobs, band_y, options, folder, progress, local_fra
                 if image.dtype != np.uint8 and not np.isfinite(image).all():
                     raise RuntimeError('Model returned non-finite predictions')
                 bgr[i] = image[:, :, ::-1] if options['mode'] == 'sttn' else image
-            np.save(folder/f'job{number:05}.npy', bgr)
-            del predictions, bgr
-            records.append(dict(**job, input_sha256=frame_hash, mask_sha256=mask_hash,
-                                clean_reference_frame=None if reference is None else job['start']+reference,
-                                reference_candidates=reference_audit,
-                                photometric_cuts=[job['start']+i for i in boundaries[1:-1]]))
-            progress(options['mode'], 45+40*(number+1)/len(jobs), f'chunk={number+1}/{len(jobs)}')
+            del predictions
+            record = dict(**job, input_sha256=frame_hash, mask_sha256=mask_hash,
+                          clean_reference_frame=None if reference is None else start+reference,
+                          reference_candidates=reference_audit,
+                          photometric_cuts=[start+i for i in boundaries[1:-1]])
+            yield record, bgr, device
+            del bgr
     finally:
         source_frames.close()
-    return records, device
 
 
-def _render(video_path, masks, jobs, band_y, folder, silent, fps, size, progress):
+def _render(video_path, masks, jobs, band_y, windows, silent, fps, size, progress):
     from backend.tools.video_io import FFmpegVideoWriter
-    by_frame = [[] for _ in range(len(masks))]
-    for job in jobs:
-        for i in range(job['start'], job['stop']):
-            by_frame[i].append(job)
-    predictions = {}
-    # Encode only the final composited frames; OCR/inference use source pixels.
-    # Audio muxing copies this stream, so CRF 18 needs no second lossy encode.
+    # Read from a second sequential decoder so inference can look ahead without
+    # retaining full-resolution frames. At most two prediction windows overlap.
+    records, live, device = [], [], 'none'
     writer = FFmpegVideoWriter(str(silent), fps, size, crf=18, preset='fast', strict=True)
     count = active_count = 0
     try:
-        for i, source in enumerate(_read_frames(video_path)):
-            if i >= len(masks):
-                raise RuntimeError('Frame count changed between decoding passes')
-            live = {j['id'] for j in by_frame[i]}
-            for key in list(predictions):
-                if key not in live:
-                    del predictions[key]
-            if np.any(masks[i]):
-                if not by_frame[i]:
-                    raise RuntimeError(f'No model window covers active frame {i}')
-                crops = {tuple(j['crop_y']) for j in by_frame[i]}
-                if len(crops) != 1:
-                    raise RuntimeError('Overlapping windows have different crops')
-                y0, y1 = next(iter(crops))
-                for key in live:
-                    if key not in predictions:
-                        predictions[key] = np.load(folder/f'job{key:05}.npy', mmap_mode='r')
-                if len(by_frame[i]) == 1:
-                    job = by_frame[i][0]
-                    prediction = predictions[job['id']][i-job['start']].astype(np.float32)
-                else:
-                    prediction = np.zeros((240, 432, 3), np.float32)
-                    denominator = 0.
-                    for job in by_frame[i]:
-                        weight = overlap_weight(i, job)
-                        prediction += predictions[job['id']][i-job['start']] * weight
-                        denominator += weight
-                    prediction /= denominator
-                source[y0:y1] = blend_prediction(source[y0:y1], prediction,
-                                                 masks[i, y0-band_y:y1-band_y])
-                active_count += 1
-            writer.write(source)
-            count = i+1
-            if i % 24 == 0:
-                progress('stitch', 85+13*count/len(masks), f'frame={count}/{len(masks)}')
+        with closing(windows), closing(_read_frames(video_path)) as frames:
+            for i, source in enumerate(frames):
+                if i >= len(masks):
+                    raise RuntimeError('Frame count changed between decoding passes')
+                live = [(job, batch) for job, batch in live if i < job['stop']]
+                if len(records) < len(jobs) and i == jobs[len(records)]['start']:
+                    try:
+                        record, batch, device = next(windows)
+                    except StopIteration as exc:
+                        raise RuntimeError('Model returned incomplete windows') from exc
+                    records.append(record)
+                    live.append((record, batch))
+                    del batch
+                    if len(records) == len(jobs):
+                        windows.close()
+                mask = masks[i]
+                if np.any(mask):
+                    if not live:
+                        raise RuntimeError(f'No model window covers active frame {i}')
+                    y0, y1 = live[0][0]['crop_y']
+                    if len(live) == 1:
+                        job, batch = live[0]
+                        prediction = batch[i-job['start']].astype(np.float32)
+                    else:
+                        prediction = np.zeros((240, 432, 3), np.float32)
+                        denominator = 0.
+                        for job, batch in live:
+                            if tuple(job['crop_y']) != (y0, y1):
+                                raise RuntimeError('Overlapping windows have different crops')
+                            weight = overlap_weight(i, job)
+                            prediction += batch[i-job['start']] * weight
+                            denominator += weight
+                        prediction /= denominator
+                    del batch
+                    source[y0:y1] = blend_prediction(source[y0:y1], prediction,
+                                                     mask[y0-band_y:y1-band_y])
+                    active_count += 1
+                writer.write(source)
+                count = i+1
+                if i % 24 == 0:
+                    progress('stitch', 45+53*count/len(masks), f'frame={count}/{len(masks)}')
     finally:
         writer.release()
-    if count != len(masks):
+    if count != len(masks) or len(records) != len(jobs):
         raise RuntimeError('Incomplete rendered video')
-    return active_count
+    return records, device, active_count
 
 
 def run_glyph_removal(video_path, area, options, detector, progress, mux_audio, retry_detector=None):
@@ -625,23 +698,32 @@ def run_glyph_removal(video_path, area, options, detector, progress, mux_audio, 
     band = (max(0, area[0]-margin), min(height, area[1]+margin))
     # Two disk-backed mask planes plus output headroom; no full-resolution
     # source-frame cache. Temp files are removed on success and on failure.
-    needed = max(1, expected)*(band[1]-band[0])*width*2 + 512*1024**2
+    step = options['ocr_sample_step'] or 2
+    area_pixels = (area[1]-area[0])*(area[3]-area[2])
+    packed_size = (area_pixels+7)//8
+    frame_bytes = ((band[1]-band[0])*width+7)//8
+    needed = max(1, expected)*frame_bytes*2 + 512*1024**2
+    if step == 2:
+        needed += max(0, expected//2)*packed_size
     if shutil.disk_usage(video_path.parent).free < needed:
         raise OSError(f'Glyph pipeline needs about {needed/1024**3:.1f} GiB temporary free space')
     output = video_path.with_name(video_path.stem+'_glyph_'+options['mode']+'.mp4')
     with tempfile.TemporaryDirectory(prefix='glyph-', dir=video_path.parent) as tmp, ExitStack() as stack:
         folder = Path(tmp)
         local_audit = {}
-        boxes, shots, ocr_frames = _scan(video_path, detector, area, band,
-                                        options['ocr_sample_step'] or 2, folder/'raw.bin', progress, expected, local_audit)
+        boxes, shots, ocr_frames = _scan(video_path, detector, area, band, step, folder/'raw.bin',
+                                        progress, expected, local_audit)
+        isolated = local_audit.pop('isolated_ocr', dict(frames=[], confirmed_frames=[], ocr_calls=0))
+        isolated['updated_frames'] = []
         local_frames = set(local_audit.get('frames', []))
         overlap_frames = local_frames.copy()
         shape = (len(boxes), band[1]-band[0], width)
-        raw = _disk_map(stack, folder/'raw.bin', shape, 'r+')
+        raw = _PackedMasks(stack, folder/'raw.bin', shape, 'r+')
         # Recover short captions before narrow-row retries can label their
         # missed frames as empty/local and exclude them from short recovery.
         short_retries = _retry_short_lines(video_path, boxes, shots, raw, detector, area, band,
                                            height, fps, local_frames, progress)
+        ocr_frames += short_retries['ocr_calls']
         narrow_retries = _retry_narrow_lines(video_path, boxes, shots, raw, detector, area, band,
                                              height, fps, progress)
         local_frames.update(narrow_retries['frames'])
@@ -650,22 +732,31 @@ def run_glyph_removal(video_path, area, options, detector, progress, mux_audio, 
         local_audit['pixel_recovered_frames'] = _recover_local_gaps(
             video_path, boxes, shots, raw, area, band, local_frames, narrow_retries['regions'])
         retries = _retry_shrunk_lines(video_path, boxes, shots, raw, retry_detector, area, band, progress, local_frames)
-        masks = _disk_map(stack, folder/'final.bin', shape)
+        ocr_frames += len(retries['frames'])
+        # The container may have reported an unknown or inaccurate frame count.
+        if shutil.disk_usage(folder).free < len(boxes)*frame_bytes + 256*1024**2:
+            raise OSError('Insufficient temporary disk space for final glyph masks')
+        masks = _PackedMasks(stack, folder/'final.bin', shape)
         stabilize_masks(raw, shots, masks)
         progress('mask', 30, 'temporal_stabilization')
-        last_border = max((i for i, lines in enumerate(boxes) if lines and i not in local_frames), default=-1)
+
+        def needs_border(i):
+            return bool(boxes[i]) and i not in local_frames
+
+        last_border = max((i for i in range(len(boxes)) if needs_border(i)), default=-1)
         if last_border >= 0:
-            frames = _read_frames(video_path)
+            frames = _read_frames(video_path, needs_border)
 
             def border(i):
                 if i > last_border:
                     return None
-                frame = next(frames, None)
-                if frame is None:
-                    raise RuntimeError('Incomplete decode during border recovery')
+                try:
+                    frame = next(frames)
+                except StopIteration as exc:
+                    raise RuntimeError('Incomplete decode during border recovery') from exc
                 if i % 24 == 0:
                     progress('mask', 30+10*(i+1)/len(boxes), 'recover_outline')
-                if boxes[i] and i not in local_frames:
+                if needs_border(i):
                     return recover_vertical_border(frame[band[0]:band[1]], boxes[i], masks[i])
 
             try:
@@ -673,7 +764,7 @@ def run_glyph_removal(video_path, area, options, detector, progress, mux_audio, 
             finally:
                 frames.close()
         # Only the stabilized plane is needed for the remaining passes and inference.
-        raw._mmap.close()
+        raw.close()
         (folder/'raw.bin').unlink()
         outline_retries = _supplement_outline_rows(video_path, masks, detector, area, band,
                                                    overlap_frames, progress)
@@ -689,13 +780,28 @@ def run_glyph_removal(video_path, area, options, detector, progress, mux_audio, 
         # 仅在背景位移和当前帧拖影均有依据时，跨切镜补齐字幕。
         transition_recovery = supplement_transition_glyphs(video_path, masks, boxes, shots,
             area, band, height, fps, local_frames, _read_frames, progress)
+        # Apply isolated glyphs after temporal recovery so they cannot propagate.
+        if isolated['confirmed_frames']:
+            region = np.s_[area[0]-band[0]:area[1]-band[0], area[2]:area[3]]
+            with (folder/'raw.bits').open('rb') as pending:
+                for i in isolated['confirmed_frames']:
+                    packed = np.fromfile(pending, dtype=np.uint8, count=packed_size)
+                    if len(packed) != packed_size:
+                        raise RuntimeError('Incomplete isolated glyph masks')
+                    target = masks[i]
+                    extra = np.unpackbits(packed, count=area_pixels).reshape(target[region].shape)
+                    if np.any(extra & (target[region] == 0)):
+                        target[region] |= extra*255
+                        masks[i] = target
+                        isolated['updated_frames'].append(i)
+            (folder/'raw.bits').unlink()
         # 在所有补全结束后保护背景标题，避免后续稳定或描边恢复重新带入误擦。
         title_guard = protect_background_titles(video_path, masks, boxes, shots, area, band, height,
                                                 detector, retry_detector, local_frames, _read_frames, progress)
         ocr_frames += title_guard['ocr_calls']
         # 片头还没有可学习的字幕行时，单独核实静止片名与当前帧字幕。
         protected_recovery = set(local_frames)
-        for recovery in (short_retries, retries, outline_retries, bilingual_retries, fade_recovery, transition_recovery):
+        for recovery in (short_retries, retries, outline_retries, bilingual_retries, fade_recovery, transition_recovery, isolated):
             protected_recovery.update(recovery.get('updated_frames', []))
         opening_title_guard = protect_opening_title(video_path, masks, boxes, shots, area, band, height, fps,
             retry_detector if retry_detector is not None else detector, protected_recovery, _read_frames, progress)
@@ -707,10 +813,10 @@ def run_glyph_removal(video_path, area, options, detector, progress, mux_audio, 
         progress('mask', 45, f'ready chunks={len(jobs)}')
         if jobs:
             clean_candidates = {i for i in local_frames if not boxes[i] and not masks[i].any()}
-            records, device = _infer(video_path, masks, jobs, band[0], options, folder, progress,
-                                     local_frames, clean_candidates)
+            windows = _infer(video_path, masks, jobs, band[0], options, progress, local_frames, clean_candidates)
             silent = folder/'silent.mp4'
-            active = _render(video_path, masks, jobs, band[0], folder, silent, fps, (width, height), progress)
+            records, device, active = _render(video_path, masks, jobs, band[0], windows, silent, fps,
+                                              (width, height), progress)
             progress('finalize', 98, 'audio_mux')
             mux_audio(silent, video_path, output)
         else:
@@ -732,7 +838,7 @@ def run_glyph_removal(video_path, area, options, detector, progress, mux_audio, 
                      bilingual_ocr=bilingual_retries,
                      fade_recovery=fade_recovery,
                      transition_recovery=transition_recovery,
-                     short_ocr=short_retries, photometric_policy='propainter_coherent_luma_shift',
+                     short_ocr=short_retries, isolated_ocr=isolated, photometric_policy='propainter_coherent_luma_shift',
                      masks_sha256=_mask_hash(masks), model_input_size=[432, 240],
                      chunk_size=80, overlap=20, feather_sigma=2, glyph_dilation=5,
                      frame_decode='sequential', mask_coverage_guard='outlined_pixels_in_ocr_line',

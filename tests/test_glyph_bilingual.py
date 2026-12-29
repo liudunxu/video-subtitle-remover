@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from backend.inpaint import glyph_pipeline as p
-from backend.tools.glyph_context import missing_bilingual_rows
+from backend.tools.glyph_context import missing_bilingual_rows, narrow_text_regions
 from backend.tools.subtitle_detect import SubtitleDetect
 
 
@@ -40,7 +40,7 @@ class BilingualTest(unittest.TestCase):
         return frames, masks, boxes, detector
 
     def supplement(self, frames, masks, boxes, detector, excluded=()):
-        with patch.object(p, '_read_frames', side_effect=lambda path: (f for f in frames)):
+        with patch.object(p, '_read_frames', side_effect=lambda path, *args: (f for f in frames)):
             return p._supplement_bilingual_rows('clip', masks, boxes, [(0, 6)], detector,
                 self.area, self.band, 1000, 25, set(excluded), Mock())
 
@@ -86,6 +86,22 @@ class BilingualTest(unittest.TestCase):
         long = boxes[:3]+[[self.english]]*30
         self.assertNotIn(32, missing_bilingual_rows(long, [(0, len(long))], self.local, 1000, 25))
 
+    def test_full_history_and_exact_row_and_neighbor_boundaries(self):
+        # Both shifts are exactly 30% of the height from the full-history median.
+        tops = [150]*40 + [156]*30 + [144]*2
+        anchors = {i: [[90, 210, y, y+20]] for i, y in enumerate(tops)}
+        row, = narrow_text_regions(anchors, [(0, len(tops))], self.local)
+        self.assertEqual(row['anchor_frames'], list(anchors))
+        self.assertEqual(row['median_box'], [90, 210, 150, 170])
+
+        # At 4 fps both endpoints of the ±2 frame search must count.
+        boxes = [[self.english] for _ in range(5)]
+        for i in (0, 1, 4):
+            boxes[i].append(self.chinese)
+        self.assertEqual(missing_bilingual_rows(boxes, [(0, 5)], self.local, 1000, 4), {2: [self.chinese]})
+        boxes.extend([[self.english, [90, 210, 173, 243]]]*3)  # Exactly 40% starts a third row.
+        self.assertEqual(missing_bilingual_rows(boxes, [(0, 8)], self.local, 1000, 4), {})
+
     def test_single_jitter_multiple_rows_and_narrow_area_do_not_trigger(self):
         _, _, boxes, _ = self.case()
         cases = [([[self.english]]*6, self.local), (boxes, (130, 230, 40, 560)),
@@ -121,19 +137,19 @@ class BilingualTest(unittest.TestCase):
             capture.get.side_effect = [600, 1000, 25, 6]
             primary = retry if reuse_primary else Mock(bbox_min_inside_ratio=.995)
             def scan(video, det, area, band, step, raw, progress, expected, local):
-                raw.write_bytes(masks.tobytes())
+                raw.write_bytes(np.packbits(masks).tobytes())
                 local.update(frames=[], trigger_frames=[])
                 return boxes, [(0, 6)], 6
             guard = p.protect_background_titles
             def check_guard(video, actual, *args):
-                self.assertTrue(actual[3, 145:215, 90:210].any())
-                self.assertFalse(actual[4, 145:215, 90:210].any())
+                self.assertTrue(actual[3][145:215, 90:210].any())
+                self.assertFalse(actual[4][145:215, 90:210].any())
                 return guard(video, actual, *args)
             with tempfile.TemporaryDirectory() as tmp, patch.object(p.cv2, 'VideoCapture', return_value=capture), \
                     patch.object(p, '_scan', side_effect=scan), \
-                    patch.object(p, '_read_frames', side_effect=lambda path: (f for f in frames)), \
+                    patch.object(p, '_read_frames', side_effect=lambda path, *args: (f for f in frames)), \
                     patch.object(p, 'protect_background_titles', side_effect=check_guard), \
-                    patch.object(p, '_infer', return_value=([], 'cpu')), patch.object(p, '_render', return_value=6):
+                    patch.object(p, '_infer', return_value=([], 'cpu')), patch.object(p, '_render', return_value=([], 'cpu', 6)):
                 result = p.run_glyph_removal(Path(tmp)/'clip.mp4', self.area,
                     dict(mode=mode, sttn_band_margin=100, ocr_sample_step=1), primary, Mock(), Mock(),
                     None if reuse_primary else retry)

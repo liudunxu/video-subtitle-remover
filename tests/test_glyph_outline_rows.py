@@ -32,7 +32,7 @@ class OutlineRowTest(unittest.TestCase):
         return detector
 
     def supplement(self, frames, masks, detector, eligible):
-        with patch.object(pipeline, '_read_frames', side_effect=lambda p: (f for f in frames)):
+        with patch.object(pipeline, '_read_frames', side_effect=lambda p, *args: (f for f in frames)):
             return pipeline._supplement_outline_rows('clip', masks, detector, self.area,
                                                        self.band, eligible, Mock())
 
@@ -137,15 +137,15 @@ class OutlineRowTest(unittest.TestCase):
             original_infer = pipeline._infer
             def infer(video, masks, *args, **kwargs):
                 self.assertTrue(masks[0].any())
-                self.assertFalse(masks[1:].any())
+                self.assertFalse(any(masks[i].any() for i in range(1, len(masks))))
                 # A recovered OCR-empty frame cannot be used as a clean reference.
                 self.assertNotIn(0, args[-1])
                 return original_infer(video, masks, *args, **kwargs)
             with tempfile.TemporaryDirectory() as folder, patch.object(
                     pipeline.cv2, 'VideoCapture', return_value=capture), patch.object(
-                    pipeline, '_read_frames', side_effect=lambda p: (f for f in frames)), patch.object(
+                    pipeline, '_read_frames', side_effect=lambda p, *args: (f.copy() for f in frames)), patch.object(
                     pipeline, '_make_model', return_value=(model, 'cpu')), patch.object(
-                    pipeline, '_infer', side_effect=infer), patch.object(pipeline, '_render', return_value=1):
+                    pipeline, '_infer', side_effect=infer), patch('backend.tools.video_io.FFmpegVideoWriter'):
                 output = pipeline.run_glyph_removal(Path(folder)/'clip.mp4', self.area,
                     dict(mode=mode, ocr_sample_step=1, sttn_band_margin=100), detector, Mock(), Mock())
                 audit = json.loads(output.with_suffix('.json').read_text())

@@ -3,6 +3,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -18,6 +19,27 @@ from backend.inpaint import glyph_pipeline as pipeline
 
 
 class GlyphOptionsTest(unittest.TestCase):
+    def test_disk_masks_keep_partial_bytes_separate_and_hash_unpacked_frames(self):
+        expected = np.zeros((4, 17, 33), np.uint8)
+        expected[1, -1, -1] = expected[2, 0, 0] = 255
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            path = Path(tmp)/'masks'
+            masks = pipeline._PackedMasks(stack, path, expected.shape)
+            for i, frame in enumerate(expected):
+                masks[i] = frame
+            masks.close()
+            self.assertEqual(path.stat().st_size, 4*((17*33+7)//8))
+            masks = pipeline._PackedMasks(stack, path, expected.shape, 'r+')
+            self.assertEqual(pipeline._mask_hash(masks), pipeline._mask_hash(expected))
+            masks[0] |= expected[1]
+            masks[1] = 0
+            np.testing.assert_array_equal(masks[0], expected[1])
+            self.assertFalse(masks[1].any())
+            masks.close()
+            path.write_bytes(b'truncated')
+            with self.assertRaisesRegex(RuntimeError, 'Incomplete raw'):
+                pipeline._PackedMasks(stack, path, expected.shape, 'r+')
+
     def test_opt_in_and_both_engines(self):
         self.assertEqual(api._normalize_options({})['mask_strategy'], 'rectangle')
         for mode in ('sttn', 'propainter'):
@@ -308,15 +330,14 @@ class ScanAndInferenceTest(unittest.TestCase):
         masks = np.full((2, 240, 432), 255, np.uint8)
         jobs = build_windows(masks, [(0, 2)], 0)
         model = Mock()
-        with tempfile.TemporaryDirectory() as folder, \
-                patch.object(pipeline, '_make_model', return_value=(model, 'cpu')), \
-                patch.object(pipeline, '_read_frames', side_effect=lambda _: (frame for _ in masks)):
+        with patch.object(pipeline, '_make_model', return_value=(model, 'cpu')), \
+                patch.object(pipeline, '_read_frames', side_effect=lambda _, *args: (frame for _ in masks)):
             def infer(image):
                 model.inpaint.return_value = [frame, image]
-                pipeline._infer('sample', masks, jobs, 0, {'mode': 'sttn'}, Path(folder), Mock())
+                (_, saved, _), = pipeline._infer('sample', masks, jobs, 0, {'mode': 'sttn'}, Mock())
+                return saved
 
-            infer(frame.astype(np.float32) + 1.5)
-            saved = np.load(Path(folder)/'job00000.npy')
+            saved = infer(frame.astype(np.float32) + 1.5)
             self.assertEqual(saved.dtype, np.uint8)
             np.testing.assert_array_equal(saved[:, 0, 0], [[15, 10, 5], [16, 11, 6]])
             with self.assertRaisesRegex(RuntimeError, 'non-finite'):
@@ -377,20 +398,21 @@ class ScanAndInferenceTest(unittest.TestCase):
         # sequential numbering, including skipped leading frames and overlap.
         frames = [np.full((240, 432, 3), i, np.uint8) for i in range(6)]
         capture = Mock()
-        capture.read.side_effect = [(True, f) for f in frames] + [(False, None)]
+        capture.read.side_effect = [(True, f) for f in frames[1:]] + [(False, None)]
         model = Mock()
         model.inpaint.side_effect = lambda batch, masks: batch
         masks = np.full((6, 240, 432), 255, np.uint8)
         jobs = [dict(id=0, start=1, stop=4, crop_y=[0, 240]),
                 dict(id=1, start=3, stop=6, crop_y=[0, 240])]
-        with tempfile.TemporaryDirectory() as temp, patch.object(
+        with patch.object(
                 pipeline, '_make_model', return_value=(model, 'cpu')), patch.object(
                 pipeline.cv2, 'VideoCapture', return_value=capture):
-            pipeline._infer('offset.mp4', masks, jobs, 0, {'mode': 'sttn'}, Path(temp), Mock())
+            list(pipeline._infer('offset.mp4', masks, jobs, 0, {'mode': 'sttn'}, Mock()))
         capture.set.assert_not_called()
         batches = [[int(f[0, 0, 0]) for f in call.args[0]] for call in model.inpaint.call_args_list]
         self.assertEqual(batches, [[1, 2, 3], [3, 4, 5]])
-        self.assertEqual(capture.read.call_count, 6)
+        capture.grab.assert_called_once()
+        self.assertEqual(capture.read.call_count, 5)
         capture.release.assert_called_once()
 
     def test_scan_supplements_boundaries_and_never_bridges_cuts(self):
@@ -407,7 +429,7 @@ class ScanAndInferenceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, patch.object(pipeline, '_read_frames', return_value=iter(frames)):
             boxes, shots, calls = pipeline._scan('unused', detector, (0, 80, 0, 120),
                                                 (0, 80), 2, Path(temp)/'raw', Mock(), len(frames))
-            self.assertEqual((Path(temp)/'raw').stat().st_size, 7*80*120)
+            self.assertEqual((Path(temp)/'raw').stat().st_size, 7*80*120//8)
         self.assertEqual(len(boxes), 7)
         self.assertEqual(shots, [(0, 3), (3, 4), (4, 7)])
         self.assertIn(180, seen)
@@ -425,6 +447,45 @@ class ScanAndInferenceTest(unittest.TestCase):
         self.assertEqual(len(boxes), 4)
         self.assertEqual(count, 3)  # 0, 2 and final frame 3.
 
+    def test_isolated_caption_requires_new_strokes_and_current_ocr_without_propagation(self):
+        area = (180, 261, 101, 360)  # Non-byte-aligned selection inside an offset band.
+        blank = np.full((480, 432, 3), 70, np.uint8)
+        text = blank.copy()
+        cv2.putText(text, 'NOW', (145, 238), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255), 3)
+        frames = [blank, text, blank]
+        detector = Mock(bbox_min_inside_ratio=1)
+        detector._box_inside_ratio.return_value = 1
+        capture = Mock()
+        capture.get.side_effect = lambda key: {
+            cv2.CAP_PROP_FRAME_WIDTH: 432, cv2.CAP_PROP_FRAME_HEIGHT: 480,
+            cv2.CAP_PROP_FPS: 24, cv2.CAP_PROP_FRAME_COUNT: 3,
+        }[key]
+        model = Mock()
+        model.inpaint.side_effect = lambda batch, masks: batch
+        for confirmed in (False, True):
+            detector.detect_subtitle.side_effect = [[], [], [[135, 255, 120, 166]] if confirmed else []]
+            with tempfile.TemporaryDirectory() as temp, \
+                    patch.object(pipeline.cv2, 'VideoCapture', return_value=capture), \
+                    patch.object(pipeline, '_read_frames', side_effect=lambda *_: (f.copy() for f in frames)), \
+                    patch.object(pipeline, '_retry_short_lines', wraps=pipeline._retry_short_lines) as short, \
+                    patch.object(pipeline, '_make_model', return_value=(model, 'cpu')), \
+                    patch('backend.tools.video_io.FFmpegVideoWriter'):
+                source = Path(temp)/'source.mp4'
+                source.write_bytes(b'source')
+                output = pipeline.run_glyph_removal(source, area, dict(mode='sttn', ocr_sample_step=2,
+                                                    sttn_band_margin=80), detector, Mock(), Mock())
+                audit = json.loads(output.with_suffix('.json').read_text())
+                self.assertEqual(short.call_args.args[1], [[], [], []])
+                self.assertEqual(audit['ocr_frames'], 3)
+                self.assertEqual(audit['isolated_ocr']['updated_frames'], [1] if confirmed else [])
+                self.assertEqual(audit['active_mask_frames'], int(confirmed))
+                self.assertFalse(list(Path(temp).glob('glyph-*')))
+        masks = model.inpaint.call_args.args[1]
+        self.assertEqual([bool(m.any()) for m in masks], [False, True, False])
+        for left, middle, right in ((text, text, blank), (blank, text, text), (blank, blank, blank)):
+            self.assertIsNone(pipeline._isolated_strokes(left, middle, right, area))
+        self.assertIsNone(pipeline._isolated_strokes(blank, text, blank, (180, 261, 0, 100)))
+
     def test_propainter_single_frame_duplicates_only_same_shot(self):
         source = np.full((240, 432, 3), (1, 20, 90), np.uint8)
         model = Mock()
@@ -434,9 +495,8 @@ class ScanAndInferenceTest(unittest.TestCase):
         masks = np.zeros((1, 240, 432), np.uint8)
         masks[:, 80:120, 100:200] = 255
         jobs = build_windows(masks, [(0, 1)], 0)
-        with tempfile.TemporaryDirectory() as temp, patch.object(pipeline, '_make_model', return_value=(model, 'cpu')), patch.object(pipeline.cv2, 'VideoCapture', return_value=capture):
-            pipeline._infer('unused', masks, jobs, 0, {'mode': 'propainter'}, Path(temp), Mock())
-            result = np.load(Path(temp)/'job00000.npy')
+        with patch.object(pipeline, '_make_model', return_value=(model, 'cpu')), patch.object(pipeline.cv2, 'VideoCapture', return_value=capture):
+            (_, result, _), = pipeline._infer('unused', masks, jobs, 0, {'mode': 'propainter'}, Mock())
         frames, model_masks = model.inpaint.call_args.args
         self.assertEqual(len(frames), 2)
         np.testing.assert_array_equal(frames[0], frames[1])
@@ -472,6 +532,34 @@ class StrictWriterTest(unittest.TestCase):
         writer._process.stdin.write.side_effect = BrokenPipeError
         with self.assertRaises(RuntimeError):
             writer.write(np.zeros((2, 2, 3), np.uint8))
+
+    def test_prefer_installed_ffmpeg_pair_over_legacy_binaries(self):
+        from backend.tools.ffmpeg_cli import FFmpegCLI
+        with patch('shutil.which', side_effect=['/current/ffmpeg', '/current/ffprobe']):
+            cli = FFmpegCLI()
+        self.assertEqual((cli.ffmpeg_path, cli.ffprobe_path), ('/current/ffmpeg', '/current/ffprobe'))
+
+    def test_truncated_last_delayed_audio_packet_does_not_replace_output(self):
+        from backend.tools.ffmpeg_cli import FFmpegCLI, mux_audio_onto_video
+        cli = Mock(ffmpeg_path='ffmpeg', ffprobe_path='ffprobe')
+
+        def execute(command, **kwargs):
+            if command[0] == 'ffmpeg':
+                Path(command[-1]).write_bytes(b'bad mux')
+                return
+            return json.dumps({'streams': [
+                {'codec_type': 'video'},
+                {'codec_type': 'audio', 'codec_name': 'aac', 'start_time': '0.018',
+                 'duration': '0.149333' if command[-1] == 'source.mp4' else '0.131333'},
+            ]})
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(FFmpegCLI, 'instance', return_value=cli), \
+                patch.object(subprocess, 'check_output', side_effect=execute):
+            target = Path(temp)/'output.mp4'
+            target.write_bytes(b'previous')
+            with self.assertRaisesRegex(RuntimeError, 'shortened'):
+                mux_audio_onto_video('silent.mp4', 'source.mp4', target)
+            self.assertEqual(target.read_bytes(), b'previous')
 
     def test_mux_offsets_relative_to_silent_video_origin(self):
         from backend.tools.ffmpeg_cli import FFmpegCLI, mux_audio_onto_video
@@ -509,6 +597,44 @@ class StrictWriterTest(unittest.TestCase):
 
 
 class CompositionAndCleanupTest(unittest.TestCase):
+    def test_render_requests_each_window_at_its_start_and_blends_exact_overlap(self):
+        masks = np.full((153, 24, 24), 255, np.uint8)
+        masks[140:150] = 0
+        jobs = build_windows(masks, [(0, 140), (140, 150), (150, 153)], 0)
+        saved = []
+        writer = Mock()
+        writer.write.side_effect = lambda frame: saved.append(int(frame[12, 12, 0]))
+
+        def windows():
+            for job, level in zip(jobs, (10, 220, 70), strict=True):
+                self.assertEqual(len(saved), job['start'])
+                shape = (job['stop']-job['start'], 240, 432, 3)
+                yield job, np.broadcast_to(np.uint8(level), shape), 'cpu'
+
+        frames = (np.full((24, 24, 3), i, np.uint8) for i in range(len(masks)))
+        with patch.object(pipeline, '_read_frames', return_value=frames), \
+                patch('backend.tools.video_io.FFmpegVideoWriter', return_value=writer):
+            records, _, active = pipeline._render('source', masks, jobs, 0, windows(), 'out', 24, (24, 24), Mock())
+        self.assertEqual(records, jobs)
+        self.assertEqual(active, 143)
+        self.assertEqual(saved, [10]*60 + list(range(20, 220, 10)) + [220]*60 + list(range(140, 150)) + [70]*3)
+        writer.release.assert_called_once()
+
+    def test_render_closes_both_streams_on_encoder_failure(self):
+        masks = np.full((2, 24, 24), 255, np.uint8)
+        jobs = build_windows(masks, [(0, 1), (1, 2)], 0)
+        frames = (np.zeros((24, 24, 3), np.uint8) for _ in masks)
+        windows = ((job, np.zeros((1, 240, 432, 3), np.uint8), 'cpu') for job in jobs)
+        writer = Mock()
+        writer.write.side_effect = RuntimeError('encoder failed')
+        with patch.object(pipeline, '_read_frames', return_value=frames), \
+                patch('backend.tools.video_io.FFmpegVideoWriter', return_value=writer), \
+                self.assertRaisesRegex(RuntimeError, 'encoder failed'):
+            pipeline._render('source', masks, jobs, 0, windows, 'out', 24, (24, 24), Mock())
+        self.assertIsNone(next(frames, None))
+        self.assertIsNone(next(windows, None))
+        writer.release.assert_called_once()
+
     def test_render_preserves_empty_frames_and_does_not_mix_shots(self):
         frames = [np.full((100, 120, 3), 60+i, np.uint8) for i in range(4)]
         originals = [frame.copy() for frame in frames]
@@ -518,12 +644,16 @@ class CompositionAndCleanupTest(unittest.TestCase):
         saved = []
         writer = Mock()
         writer.write.side_effect = lambda frame: saved.append(frame.copy())
-        with tempfile.TemporaryDirectory() as temp, patch.object(pipeline, '_read_frames', return_value=iter(frames)), patch('backend.tools.video_io.FFmpegVideoWriter', return_value=writer):
-            folder = Path(temp)
+
+        def windows():
             for job in jobs:
-                np.save(folder/f'job{job["id"]:05}.npy', np.full(
-                    (job['stop']-job['start'], 240, 432, 3), 100+job['id']*80, np.uint8))
-            active = pipeline._render('unused', masks, jobs, 0, folder, folder/'out.mp4', 24, (120, 100), Mock())
+                yield job, np.full((job['stop']-job['start'], 240, 432, 3), 100+job['id']*80, np.uint8), 'cpu'
+
+        with patch.object(pipeline, '_read_frames', return_value=(f for f in frames)), \
+                patch('backend.tools.video_io.FFmpegVideoWriter', return_value=writer):
+            records, device, active = pipeline._render('unused', masks, jobs, 0, windows(), 'out.mp4', 24, (120, 100), Mock())
+        self.assertEqual(records, jobs)
+        self.assertEqual(device, 'cpu')
         self.assertEqual(active, 2)
         np.testing.assert_array_equal(saved[0], originals[0])
         np.testing.assert_array_equal(saved[3], originals[3])
@@ -542,14 +672,19 @@ class CompositionAndCleanupTest(unittest.TestCase):
         def scan(video, detector, area, band, step, path, progress, count, local_audit):
             mask = np.zeros((100, 120), np.uint8)
             mask[40:60, 50:70] = 255
-            path.write_bytes(mask.tobytes())
+            path.write_bytes(np.packbits(mask).tobytes())
             return [[]], [(0, 1)], 1
         mux = Mock()
-        with tempfile.TemporaryDirectory() as temp, patch.object(pipeline.cv2, 'VideoCapture', return_value=capture), patch.object(pipeline, '_scan', side_effect=scan), patch.object(pipeline, '_read_frames', return_value=iter([frame])), patch.object(pipeline, '_infer', side_effect=RuntimeError('model failed')):
+        with tempfile.TemporaryDirectory() as temp, patch.object(pipeline.cv2, 'VideoCapture', return_value=capture), \
+                patch.object(pipeline, '_scan', side_effect=scan), \
+                patch.object(pipeline, '_read_frames', return_value=(frame for _ in range(1))), \
+                patch.object(pipeline, '_make_model', side_effect=RuntimeError('model failed')), \
+                patch('backend.tools.video_io.FFmpegVideoWriter') as writer:
             with self.assertRaisesRegex(RuntimeError, 'model failed'):
                 pipeline.run_glyph_removal(Path(temp)/'in.mp4', None,
                     api._normalize_options({'mask_strategy': 'glyph'}), Mock(), Mock(), mux)
             self.assertEqual(list(Path(temp).iterdir()), [])
+            writer.return_value.release.assert_called_once()
         mux.assert_not_called()
 
 

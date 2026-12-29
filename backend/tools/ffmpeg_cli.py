@@ -1,6 +1,7 @@
 import json
 import os
 import platform
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -24,6 +25,11 @@ class FFmpegCLI:
         suffix = '.exe' if system == 'Windows' else ''
         self.ffmpeg_path = 'ffmpeg' + suffix
         self.ffprobe_path = 'ffprobe' + suffix
+        # The bundled 4.4.1 can shorten the last AAC packet by the audio start offset.
+        ffmpeg, ffprobe = shutil.which(self.ffmpeg_path), shutil.which(self.ffprobe_path)
+        if ffmpeg and ffprobe:
+            self.ffmpeg_path, self.ffprobe_path = ffmpeg, ffprobe
+            return
         if folder:
             directory = Path(BASE_DIR) / 'ffmpeg' / folder
             if system == 'Windows' and (directory / 'fs_manifest.csv').is_file():
@@ -37,13 +43,17 @@ class FFmpegCLI:
 def mux_audio_onto_video(video_only_path, audio_source_path, dest_path, timeout=600):
     """Copy the encoded video once, restoring the original A/V start offset."""
     cli = FFmpegCLI.instance()
-    starts = []
-    for path in (audio_source_path, video_only_path):
+
+    def streams_for(path):
         probe = subprocess.check_output([
             cli.ffprobe_path, '-v', 'error', '-show_entries',
-            'stream=codec_type,codec_name,start_time', '-of', 'json', str(path),
+            'stream=codec_type,codec_name,start_time,duration', '-of', 'json', str(path),
         ], stdin=subprocess.DEVNULL, timeout=60)
-        streams = json.loads(probe)['streams']
+        return json.loads(probe)['streams']
+
+    starts = []
+    for path in (audio_source_path, video_only_path):
+        streams = streams_for(path)
         video = next((s for s in streams if s['codec_type'] == 'video'), None)
         if video is None:
             raise RuntimeError('Missing video stream during audio mux')
@@ -65,4 +75,8 @@ def mux_audio_onto_video(video_only_path, audio_source_path, dest_path, timeout=
         ], stdin=subprocess.DEVNULL, timeout=timeout)
         if not output.is_file() or not output.stat().st_size:
             raise RuntimeError('FFmpeg did not produce the muxed video')
+        if audio and audio.get('codec_name') == 'aac' and float(audio.get('start_time', 0)) > 0:
+            copied = next((s for s in streams_for(output) if s['codec_type'] == 'audio'), None)
+            if not copied or float(copied.get('duration', 0)) + .001 < float(audio.get('duration', 0)):
+                raise RuntimeError('FFmpeg shortened delayed AAC audio. Use a current FFmpeg build.')
         output.replace(target)

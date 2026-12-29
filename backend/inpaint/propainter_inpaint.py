@@ -11,9 +11,11 @@ import torch
 from backend.inpaint.video.model.modules.flow_comp_raft import RAFT_bi
 from backend.inpaint.video.model.recurrent_flow_completion import RecurrentFlowCompleteNet
 from backend.inpaint.video.model.propainter import InpaintGenerator
+from backend.inpaint.model_cache import load_weights
 from backend.inpaint.utils.sttn_utils import frames_to_tensor
 from backend.tools.hardware_accelerator import memory_limited_batch
 from backend.tools.inpaint_tools import get_inpaint_area_by_mask
+from backend.tools.video_io import original_bands
 
 
 def binary_mask(mask, th=0.1):
@@ -125,12 +127,11 @@ class PropainterInpaint:
         self.ref_stride = 10
         # Iterations for RAFT inference
         self.raft_iter = 20
-        # 设置raft模型
-        self.fix_raft = self.init_raft_model()
-        # 设置fix_flow模型
-        self.fix_flow_complete = self.init_fix_flow_model()
-        # 设置inpaint模型
-        self.model = self.init_inpaint_model()
+        paths = [os.path.join(model_dir, name) for name in
+                 ('raft-things.pth', 'recurrent_flow_completion.pth', 'ProPainter.pth')]
+        self.fix_raft, self.fix_flow_complete, self.model = load_weights(
+            device, (PropainterInpaint, self.use_half), paths,
+            lambda: (self.init_raft_model(), self.init_fix_flow_model(), self.init_inpaint_model()))
 
     def init_raft_model(self):
         # set up RAFT and flow competition model
@@ -301,7 +302,7 @@ class PropainterInpaint:
         return [np.where(binary_masks[i, :, :, None], image[:, :, ::-1], ori_frames[i])
                 if active[i] else ori_frames[i].copy() for i, image in enumerate(comp_frames)]
 
-    def __call__(self, input_frames: List[np.ndarray], input_mask: np.ndarray):
+    def __call__(self, input_frames: List[np.ndarray], input_mask: np.ndarray, *, inplace=False):
         """
         :param input_frames: 原视频帧
         :param input_mask: 字幕区域mask
@@ -309,9 +310,8 @@ class PropainterInpaint:
         height, width = input_mask.shape
         # RAFT needs a 2x2 grid after 8x downsampling and three pooling steps.
         areas = get_inpaint_area_by_mask(width, height, max(128, width * 3 // 16), input_mask)
-        output = [frame.copy() for frame in input_frames]
-        for y0, y1, _, _ in areas:
-            frames = [frame[y0:y1] for frame in input_frames]
+        output = input_frames if inplace else [frame.copy() for frame in input_frames]
+        for y0, y1, frames in original_bands(input_frames, areas, inplace):
             mask = input_mask[y0:y1]
             bottom = max(128 - (y1-y0), (y0-y1) % 8)
             right = max(128 - width, -width % 8)

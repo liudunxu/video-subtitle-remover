@@ -82,6 +82,9 @@ def test_frame_batch_pressure_and_oom_retry_keep_order(monkeypatch):
     assert torch.equal(frame_batches(layer, frames, 432 * 240, decode=True), frames + 1)
     assert calls == [4, 2, 2, 2, 2, 1]
     calls.clear()
+    assert torch.equal(frame_batches(layer, frames, 432 * 240, decode=True), frames + 1)
+    assert calls == [2, 2, 2, 2, 1]
+    calls.clear()
     monkeypatch.setattr(hw, 'available_memory', lambda device: 0)
     assert torch.equal(frame_batches(layer, frames, 432 * 240), frames + 1)
     assert calls == [1] * len(frames)
@@ -89,6 +92,55 @@ def test_frame_batch_pressure_and_oom_retry_keep_order(monkeypatch):
         frame_batches(Mock(side_effect=torch.cuda.OutOfMemoryError()), frames, 1)
     with pytest.raises(RuntimeError, match='invalid'):
         frame_batches(Mock(side_effect=RuntimeError('invalid')), frames, 1)
+
+
+@pytest.mark.parametrize('duration,chosen', [(1., 2), (1.9, 4), (3., 4)])
+def test_batch_calibration_uses_real_frames_once_and_respects_memory(monkeypatch, duration, chosen):
+    from backend.inpaint.utils import sttn_utils
+
+    clock = Mock(side_effect=[0., 4., 10., 10. + duration])
+    monkeypatch.setattr(sttn_utils, '_batch_time', clock)
+    monkeypatch.setattr(hw, 'available_memory', lambda device: 8 << 30)
+    frames = torch.arange(16)
+    calls = []
+
+    def layer(batch):
+        calls.append(len(batch))
+        return batch * 2
+
+    def run(values):
+        calls.clear()
+        assert torch.equal(frame_batches(layer, values, 432 * 240, decode=True), values * 2)
+
+    run(frames)
+    assert calls == [4, 4, 2, 2] + [chosen] * (4 // chosen)
+    run(frames)
+    assert calls == [chosen] * (16 // chosen)
+    run(frames[:8].float())
+    assert calls == [4, 4]
+    monkeypatch.setattr(hw, 'available_memory', lambda device: 0)
+    run(frames)
+    assert calls == [1] * 16
+    assert clock.call_count == 4
+
+
+def test_batch_calibration_can_grow_when_memory_recovers(monkeypatch):
+    from backend.inpaint.utils import sttn_utils
+
+    calls = []
+    def layer(x):
+        calls.append(len(x))
+        return x
+
+    monkeypatch.setattr(sttn_utils, '_batch_time', Mock(side_effect=[0., 2., 2., 3.]))
+    monkeypatch.setattr(hw, 'available_memory', lambda device: 900 << 20)
+    frames = torch.arange(8)
+    frame_batches(layer, frames, 432 * 240, decode=True)
+    assert calls == [2, 2, 1, 1, 2]
+    calls.clear()
+    monkeypatch.setattr(hw, 'available_memory', lambda device: 4 << 30)
+    frame_batches(layer, frames, 432 * 240, decode=True)
+    assert calls == [4, 4]
 
 
 def test_attention_splits_queries_without_dropping_any_keys(monkeypatch):

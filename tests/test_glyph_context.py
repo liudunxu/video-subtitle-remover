@@ -41,7 +41,7 @@ class LocalOCRTest(unittest.TestCase):
                             pipeline, '_read_frames', return_value=iter([frame]*3)):
                         path = Path(folder)/'masks'
                         boxes, _, calls = pipeline._scan('clip', detector, area, band, 1, path, Mock(), 3, audit)
-                        masks = np.fromfile(path, np.uint8).reshape(3, 320, 1080)
+                        masks = np.unpackbits(np.fromfile(path, np.uint8)).reshape(3, 320, 1080)*255
                     self.assertEqual(audit['frames'], [0, 1, 2] if strict else [])
                     self.assertEqual(audit['trigger_frames'], [0] if strict else [])
                     self.assertEqual(calls, 4 if strict else 3)
@@ -81,7 +81,7 @@ class LocalOCRTest(unittest.TestCase):
                 pipeline, '_read_frames', return_value=iter([frame])):
             path = Path(folder)/'masks'
             pipeline._scan('clip', detector, area, band, 1, path, Mock(), 1, audit)
-            mask = np.fromfile(path, np.uint8).reshape(600, 1080)
+            mask = np.unpackbits(np.fromfile(path, np.uint8)).reshape(600, 1080)*255
         self.assertEqual(audit, dict(frames=[0], trigger_frames=[0]))
         self.assertTrue(mask[300:360, 80:220].any())
         self.assertFalse(mask[320:340, 900:908].any())
@@ -189,7 +189,7 @@ class NarrowOCRTest(unittest.TestCase):
         raw = np.zeros((len(boxes), 450, 600), np.uint8)
         # Distinct preexisting masks make accidental replacement observable.
         raw[:, 0, 0] = 255
-        with patch.object(pipeline, '_read_frames', side_effect=lambda p: (f for f in frames)):
+        with patch.object(pipeline, '_read_frames', side_effect=lambda p, *args: (f for f in frames)):
             audit = pipeline._retry_narrow_lines('clip', boxes, shots or [(0, len(boxes))], raw,
                 detector, area or self.area, self.band, 1200, fps, Mock())
         return raw, audit
@@ -325,15 +325,15 @@ class NarrowOCRTest(unittest.TestCase):
             checked = []
             def infer(video, masks, *args, **kwargs):
                 self.assertTrue(masks[2].any())
-                self.assertFalse(masks[2, :154].any())
-                self.assertFalse(masks[2, 218:].any())
+                self.assertFalse(masks[2][:154].any())
+                self.assertFalse(masks[2][218:].any())
                 self.assertFalse(masks[3].any())
                 checked.append(True)
                 return original_infer(video, masks, *args, **kwargs)
             with tempfile.TemporaryDirectory() as folder, patch.object(pipeline.cv2, 'VideoCapture', return_value=capture), patch.object(
-                    pipeline, '_read_frames', side_effect=lambda p: (f for f in frames)), patch.object(
+                    pipeline, '_read_frames', side_effect=lambda p, *args: (f.copy() for f in frames)), patch.object(
                     pipeline, '_make_model', return_value=(model, 'cpu')), patch.object(
-                    pipeline, '_infer', side_effect=infer), patch.object(pipeline, '_render', return_value=3):
+                    pipeline, '_infer', side_effect=infer), patch('backend.tools.video_io.FFmpegVideoWriter'):
                 output = pipeline.run_glyph_removal(Path(folder)/'clip.mp4', self.area,
                     dict(mode=mode, ocr_sample_step=1, sttn_band_margin=100), detector, Mock(), Mock())
                 audit = json.loads(output.with_suffix('.json').read_text())
@@ -381,7 +381,7 @@ class ShortTextTest(unittest.TestCase):
         detector = Mock()
         detector.detect_subtitle.return_value = [[30, 50, 40, 75]]
         area = (30, 130, 40, 130)
-        boxes, mask = short_text_mask(self.short_frame(), detector, area)
+        boxes, mask, _ = short_text_mask(self.short_frame(), detector, area)
         self.assertEqual(boxes, [[70, 90, 70, 105]])
         self.assertTrue(np.all(mask[72:99, 72:88]))
         self.assertTrue(np.all(mask[51:56, 75:84]))
@@ -400,7 +400,7 @@ class ShortTextTest(unittest.TestCase):
         detached = self.short_frame()
         detached[65:110] = 150
         for frame in [np.full_like(pale, 150), pale, unoutlined, detached]:
-            boxes, mask = short_text_mask(frame, detector, (30, 130, 40, 130))
+            boxes, mask, _ = short_text_mask(frame, detector, (30, 130, 40, 130))
             self.assertEqual(boxes, [])
             self.assertFalse(mask.any())
         for coords in [[], [[0, 50, 40, 75]], [[5, 85, 40, 75]]]:
@@ -410,10 +410,11 @@ class ShortTextTest(unittest.TestCase):
     def test_enlarged_retry_maps_detections_back_to_original_pixels(self):
         detector = Mock()
         detector.detect_subtitle.side_effect = [[], [[60, 100, 80, 150]]]
-        boxes, mask = short_text_mask(self.short_frame(), detector, (30, 130, 40, 130))
+        boxes, mask, calls = short_text_mask(self.short_frame(), detector, (30, 130, 40, 130))
         self.assertEqual(boxes, [[70, 90, 70, 105]])
         self.assertTrue(np.all(mask[72:99, 72:88]))
         self.assertTrue(np.all(mask[51:56, 75:84]))
+        self.assertEqual(calls, 2)
         self.assertEqual([c.args[0].shape[:2] for c in detector.detect_subtitle.call_args_list],
                          [(100, 90), (200, 180)])
 
@@ -430,6 +431,7 @@ class ShortTextTest(unittest.TestCase):
                 audit = pipeline._retry_short_lines('clip', boxes, [(0, 3)], raw, detector,
                     (0, 160, 0, 180), (0, 160), 1000, 25, set(), Mock())
             self.assertEqual(audit['updated_frames'], [0, 1, 2] if present else [])
+            self.assertEqual(audit['ocr_calls'], 3 if present else 6)
             self.assertEqual(raw[0, 10, 10], 255)
             self.assertEqual(bool(raw[1].any()), present)
             self.assertEqual(bool(boxes[1]), present)
@@ -469,17 +471,18 @@ class ShortTextTest(unittest.TestCase):
                     cv2.CAP_PROP_FPS: 25, cv2.CAP_PROP_FRAME_COUNT: len(frames),
                 }[key]
                 def infer(video, masks, *args, **kwargs):
-                    self.assertTrue(np.all(masks[3, 72:99, 72:88]))
-                    self.assertTrue(np.all(masks[3, 51:56, 75:84]))
+                    self.assertTrue(np.all(masks[3][72:99, 72:88]))
+                    self.assertTrue(np.all(masks[3][51:56, 75:84]))
                     self.assertFalse(masks[5].any())  # Real blank remains blank.
                     return [], 'cpu'
                 with tempfile.TemporaryDirectory() as folder, patch.object(
                         pipeline.cv2, 'VideoCapture', return_value=capture), patch.object(
-                        pipeline, '_read_frames', side_effect=lambda p: (f for f in frames)), patch.object(
-                        pipeline, '_infer', side_effect=infer), patch.object(pipeline, '_render', return_value=5):
+                        pipeline, '_read_frames', side_effect=lambda p, *args: (f.copy() for f in frames)), patch.object(
+                        pipeline, '_infer', side_effect=infer), patch.object(pipeline, '_render', return_value=([], 'cpu', 5)):
                     output = pipeline.run_glyph_removal(Path(folder)/'clip.mp4', (0, 200, 0, 220),
                         dict(mode=mode, ocr_sample_step=1, sttn_band_margin=100), detector, Mock(), Mock())
                     audit = json.loads(output.with_suffix('.json').read_text())
+                self.assertEqual(audit['ocr_frames'], detector.detect_subtitle.call_count)
                 self.assertIn(3, audit['short_ocr']['updated_frames'])
                 self.assertNotIn(3, audit['narrow_ocr']['frames'])
 
@@ -511,14 +514,13 @@ class PhotometricContextTest(unittest.TestCase):
         for mode in ['propainter', 'sttn']:
             model = Mock()
             model.inpaint.side_effect = lambda frames, masks: [f.copy() for f in frames]
-            with tempfile.TemporaryDirectory() as folder, patch.object(pipeline, '_make_model', return_value=(model, 'cpu')), patch.object(
+            with patch.object(pipeline, '_make_model', return_value=(model, 'cpu')), patch.object(
                     pipeline, '_read_frames', return_value=(f.copy() for f in frames)):
-                records, _ = pipeline._infer('clip', masks, jobs, 0, {'mode': mode}, Path(folder), Mock())
-                predicted = np.load(Path(folder)/'job00000.npy')
+                (record, predicted, _), = pipeline._infer('clip', masks, jobs, 0, {'mode': mode}, Mock())
             np.testing.assert_array_equal(predicted, frames)
             contexts = [[int(f[0, 0, 0]) for f in call.args[0]] for call in model.inpaint.call_args_list]
             self.assertEqual(contexts, [[70, 70], [90, 90]] if mode == 'propainter' else [[70, 70, 90, 110, 110]])
-            self.assertEqual(records[0]['photometric_cuts'], [2, 3] if mode == 'propainter' else [])
+            self.assertEqual(record['photometric_cuts'], [2, 3] if mode == 'propainter' else [])
 
     def test_incomplete_propainter_segment_fails_instead_of_losing_frames(self):
         frame = np.full((240, 432, 3), 70, np.uint8)
@@ -526,10 +528,10 @@ class PhotometricContextTest(unittest.TestCase):
         masks[:, 80:100, 80:100] = 255
         model = Mock()
         model.inpaint.return_value = [frame]  # Singleton is sent as a pair.
-        with tempfile.TemporaryDirectory() as folder, patch.object(pipeline, '_make_model', return_value=(model, 'cpu')), patch.object(
+        with patch.object(pipeline, '_make_model', return_value=(model, 'cpu')), patch.object(
                 pipeline, '_read_frames', return_value=(f for f in [frame])), self.assertRaisesRegex(RuntimeError, 'incomplete segment'):
-            pipeline._infer('clip', masks, [dict(id=0, start=0, stop=1, crop_y=[0, 240])], 0,
-                            {'mode': 'propainter'}, Path(folder), Mock())
+            list(pipeline._infer('clip', masks, [dict(id=0, start=0, stop=1, crop_y=[0, 240])], 0,
+                                 {'mode': 'propainter'}, Mock()))
 
 
 class ReferenceSelectionTest(unittest.TestCase):
@@ -570,11 +572,11 @@ class ReferenceSelectionTest(unittest.TestCase):
             with self.subTest(mode=mode, local_frames=local_frames):
                 model = Mock()
                 model.inpaint.side_effect = lambda frames, masks, **kwargs: frames
-                with tempfile.TemporaryDirectory() as folder, patch.object(pipeline, '_make_model', return_value=(model, 'cpu')), patch.object(
+                with patch.object(pipeline, '_make_model', return_value=(model, 'cpu')), patch.object(
                     pipeline, '_read_frames', return_value=(f.copy() for f in [self.text, self.clean])):
-                    records, _ = pipeline._infer('clip', masks, jobs, 0, {'mode': mode}, Path(folder), Mock(), local_frames, {1})
+                    (record, _, _), = pipeline._infer('clip', masks, jobs, 0, {'mode': mode}, Mock(), local_frames, {1})
                 self.assertEqual(model.inpaint.call_args.kwargs, {'extra_reference_indices': [1]} if expected else {})
-                self.assertEqual(records[0]['clean_reference_frame'], 1 if expected else None)
+                self.assertEqual(record['clean_reference_frame'], 1 if expected else None)
 
     def test_sttn_extra_references_are_deduplicated_and_do_not_leak_to_next_call(self):
         import torch

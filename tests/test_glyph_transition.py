@@ -61,7 +61,7 @@ class TransitionTest(unittest.TestCase):
     def run_case(self, frames, boxes, masks, shots=None, area=None, excluded=(), read=None):
         return supplement_transition_glyphs('clip', masks, boxes, shots or self.shots,
             area or self.area, self.band, self.height, 30, excluded,
-            read or (lambda _: (frame for frame in frames)), Mock())
+            read or (lambda _, needed: (f if needed(i) else None for i, f in enumerate(frames))), Mock())
 
     def test_moving_text_recovered_in_both_directions_and_clipped(self):
         for direction in (-1, 1):
@@ -120,7 +120,7 @@ class TransitionTest(unittest.TestCase):
     def test_truncated_decode_fails_and_closes_generator(self):
         frames, boxes, masks = self.case()
         closed = []
-        def read(_):
+        def read(_, needed):
             try:
                 yield from frames[:10]
             finally:
@@ -142,7 +142,7 @@ class TransitionTest(unittest.TestCase):
 
             def scan(video, detector, area, band, step, raw, progress, expected, local):
                 self.assertEqual(band, (580, 970))
-                raw.write_bytes(raw_masks.tobytes())
+                raw.write_bytes(np.packbits(raw_masks).tobytes())
                 local.update(frames=[], trigger_frames=[])
                 return boxes, self.shots, len(frames)
 
@@ -157,15 +157,15 @@ class TransitionTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp, \
                     patch.object(pipeline.cv2, 'VideoCapture', return_value=capture), \
                     patch.object(pipeline, '_scan', side_effect=scan), \
-                    patch.object(pipeline, '_read_frames', side_effect=lambda path: (f for f in frames)), \
-                    patch.object(pipeline, '_retry_short_lines', return_value={'frames': [], 'regions': {}}), \
+                    patch.object(pipeline, '_read_frames', side_effect=lambda path, *args: (f for f in frames)), \
+                    patch.object(pipeline, '_retry_short_lines', return_value={'frames': [], 'regions': {}, 'ocr_calls': 0}), \
                     patch.object(pipeline, '_retry_narrow_lines', return_value={'frames': [], 'regions': {}, 'ocr_calls': 0}), \
                     patch.object(pipeline, '_retry_shrunk_lines', return_value={'frames': [], 'updated_frames': []}), \
                     patch.object(pipeline, '_supplement_outline_rows', return_value={'ocr_calls': 0}), \
                     patch.object(pipeline, '_supplement_bilingual_rows', return_value={'ocr_calls': 0}), \
                     patch.object(pipeline, 'protect_background_titles', side_effect=guard), \
                     patch.object(pipeline, '_infer', side_effect=infer), \
-                    patch.object(pipeline, '_render', return_value=14):
+                    patch.object(pipeline, '_render', return_value=([], 'cpu', 14)):
                 output = pipeline.run_glyph_removal(Path(tmp)/'clip.mp4', self.area,
                     dict(mode=mode, sttn_band_margin=100, ocr_sample_step=1), Mock(), Mock(), Mock())
                 audit = json.loads(output.with_suffix('.json').read_text())

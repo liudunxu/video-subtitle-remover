@@ -212,6 +212,8 @@ curl --fail --location "$(jq -er '.download_url' result.json)" -o output.mp4
 
 擦除前的自动定位会调整[独立检测参数](#检测参数-detect_options)，默认请求 `sample_count=48` 和 `crop_to_band=false`，强制 `multi_group_union=true`、`padding_x` 至少 96。非 HPI 快速路径可将未显式指定的采样数限制为 24，并默认裁带检测。Glyph 自动区域保持上下范围并扩展到全帧宽，显式区域不自动放宽。
 
+擦除前的自动定位会尽量覆盖片头、中段和片尾。总帧数已知、早停阈值至少为 2 且小于可用采样点数时，先在原有采样点里均匀选取与阈值相同数量的帧。命中不足时按时间顺序检查剩余采样点，达到阈值即停。此调整不增加采样上限。显式设 `early_stop_hit_frames=0` 可关闭早停。独立检测仍按时间顺序采样。
+
 擦除阶段的 `options.ocr_preset` 与找区域阶段的 `detect_options.ocr_preset` 分开设置。传统矩形路径的 `default` 沿用模型阈值。选择 `fast` 或 `turbo` 且已有单个选区、`bbox_min_inside_ratio>0` 时，OCR 只看选区上下各留 32 像素的全宽带，框映射回原图后仍按原窗口过滤。上下文不会扩大选区。裁剪可能影响小字和贴边文字，漏检时可切回 `default` 或尝试 `fuzzy`。
 
 传统 OCR 自适应采样步长为 2 帧，达到 30 fps 时为 3 帧，达到 60 fps 时为 4 帧。只将采样帧转换成图像，探测和擦除复用同一次检测结果。采样间隔过大会漏掉短字幕。PaddleOCR 构造参数根据版本映射，无法设置框阈值时按预测结果的 `dt_scores` 过滤。
@@ -258,6 +260,8 @@ Glyph 固定 432×240、80 帧窗口和 20 帧重叠。显式传旧矩形外扩�
 `post_refine_edge_threshold=0`、`post_refine_diff_threshold=0` 和 `post_refine_feather=0` 分别关闭边缘检测、差异过滤和修边羽化。`residual_dark_nbhd_radius=0` 关闭二维邻域，纵向检查仍由 `residual_dark_vertical_strip_px` 控制。
 
 复检模糊默认从首帧起每 5 帧采样一次，额外检查容器标记的末帧。容器帧数不准时，可设 `post_verify_blur_sample_every=1` 逐帧复检。命中帧向前后各扩展 `post_verify_blur_boundary` 帧（默认 3），范围包含两端。第二遍复用成功的 OCR 结果，包括空检测。
+
+复检时，采样帧或邻帧的 OCR 发生异常会在该帧重试一次。重试仍失败或全片未解码出任何帧时，任务失败，同步请求返回 500。若所有采样均正常且未检测到文字，直接沿用上游视频。
 
 `post_verify_blur_max_ratio` 为候选帧占实际解码帧数的百分比上限（默认 85）。占比等于上限时仍执行模糊，超过上限则跳过。设为 0 时跳过复检，`post_verify_blur_force=true` 时忽略上限。
 

@@ -1,4 +1,8 @@
 """Conservative local OCR recovery and model context safeguards."""
+from bisect import bisect_left, bisect_right
+from heapq import heappush, heappushpop
+from operator import itemgetter
+
 import cv2
 import numpy as np
 
@@ -15,6 +19,37 @@ def matches_text_row(box, row):
             abs((box[2]+box[3]-row[2]-row[3])/2) <= .45*height)
 
 
+def _group_rows(samples, *, bilingual):
+    """Track exact top and bottom medians over the full history of each row."""
+    groups = []
+    for i, box in samples:
+        y0, y1 = box[2:]
+        height = y1-y0
+        for group, edges in groups:
+            top, bottom = (-low[0] if len(low) > len(high) else (high[0]-low[0])/2
+                           for low, high in edges)
+            old_height = bottom-top
+            if bilingual:
+                matches = (abs((y0+y1-top-bottom)/2) < .4*min(height, old_height)
+                           and .65 < height/old_height < 1.5)
+            else:
+                matches = (abs((y0+y1)/2-(top+bottom)/2) <= .3*min(height, old_height)
+                           and .65 <= height/old_height <= 1.5)
+            if matches:
+                break
+        else:
+            group, edges = [], [([], []), ([], [])]
+            groups.append((group, edges))
+        group.append((i, box))
+        # The lower half is a max-heap with at most one extra value.
+        for value, (low, high) in zip((y0, y1), edges):
+            if len(low) == len(high):
+                heappush(low, -heappushpop(high, float(value)))
+            else:
+                heappush(high, -heappushpop(low, -float(value)))
+    return [group for group, _ in groups]
+
+
 def missing_bilingual_rows(boxes, shots, area, frame_height, fps, excluded=()):
     """同镜头双行字幕缺一行时提出补检目标，邻帧不提供替换掩膜。"""
     ay0, ay1, ax0, ax1 = area
@@ -24,25 +59,10 @@ def missing_bilingual_rows(boxes, shots, area, frame_height, fps, excluded=()):
     radius = max(1, min(15, round(fps*.5)))
     targets = {}
     for start, stop in shots:
-        groups = []
-        for i in range(start, stop):
-            if i in excluded:
-                continue
-            for box in boxes[i]:
-                x0, x1, y0, y1 = box
-                if not (subtitle_line_shape(box, frame_height, min_aspect=.3) and
-                        ax0 <= x0 < x1 <= ax1 and ay0 <= y0 < y1 <= ay1):
-                    continue
-                height = y1-y0
-                for group in groups:
-                    old = np.median([b for _, b in group], axis=0)
-                    old_height = old[3]-old[2]
-                    if (abs((y0+y1-old[2]-old[3])/2) < .4*min(height, old_height)
-                            and .65 < height/old_height < 1.5):
-                        group.append((i, box))
-                        break
-                else:
-                    groups.append([(i, box)])
+        samples = ((i, b) for i in range(start, stop) if i not in excluded for b in boxes[i]
+                   if subtitle_line_shape(b, frame_height, min_aspect=.3)
+                   and ax0 <= b[0] < b[1] <= ax1 and ay0 <= b[2] < b[3] <= ay1)
+        groups = _group_rows(samples, bilingual=True)
         supported = [g for g in groups if len({i for i, _ in g}) >= 3]
         if len(supported) != 2:
             continue
@@ -58,7 +78,10 @@ def missing_bilingual_rows(boxes, shots, area, frame_height, fps, excluded=()):
                     continue
                 if not any(matches_text_row(b, rows[1-k]) for b in boxes[i]):
                     continue
-                nearby = [(j, b) for j, b in supported[k] if abs(j-i) <= radius]
+                group = supported[k]
+                first = bisect_left(group, i-radius, key=itemgetter(0))
+                last = bisect_right(group, i+radius, key=itemgetter(0))
+                nearby = group[first:last]
                 if len({j for j, _ in nearby}) >= 3:
                     targets.setdefault(i, []).append(np.median([b for _, b in nearby], axis=0).tolist())
     return targets
@@ -72,20 +95,8 @@ def narrow_text_regions(anchors, shots, area):
     """
     regions = []
     for shot, (start, stop) in enumerate(shots):
-        groups = []
-        for i in range(start, stop):
-            for box in anchors.get(i, []):
-                height = box[3]-box[2]
-                center = (box[2]+box[3])/2
-                for group in groups:
-                    old = np.median([b for _, b in group], axis=0)
-                    old_height = old[3]-old[2]
-                    if (abs(center-(old[2]+old[3])/2) <= .3*min(height, old_height)
-                            and .65 <= height/old_height <= 1.5):
-                        group.append((i, box))
-                        break
-                else:
-                    groups.append([(i, box)])
+        samples = ((i, b) for i in range(start, stop) for b in anchors.get(i, []))
+        groups = _group_rows(samples, bilingual=False)
         supported = [g for g in groups if len({i for i, _ in g}) >= 2]
         if len(supported) != 1:
             continue
@@ -143,7 +154,7 @@ def short_text_mask(frame, detector, area):
     boxes = []
     # Tiny crops are sensitive to detector resizing/rounding. One enlarged
     # retry may recover a missed body; all pixel tests still use the source.
-    for scale in (1, 2):
+    for calls, scale in enumerate((1, 2), 1):
         image = search if scale == 1 else cv2.resize(search, None, fx=scale, fy=scale)
         for coords in detector.detect_subtitle(image):
             x0, x1, y0, y1 = (v/scale for v in coords)
@@ -185,7 +196,7 @@ def short_text_mask(frame, detector, area):
     mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
     mask[:ay0] = mask[ay1:] = 0
     mask[:, :ax0] = mask[:, ax1:] = 0
-    return accepted, mask
+    return accepted, mask, calls
 
 
 def photometric_boundaries(frames, masks):

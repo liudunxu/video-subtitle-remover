@@ -24,7 +24,7 @@ def fading_targets(masks, boxes, shots, area, height, fps, excluded=()):
                 if not (subtitle_line_shape(box, height) and
                         ax0 <= x0 < x1 <= ax1 and ay0 <= y0 < y1 <= ay1):
                     continue
-                count = int(np.count_nonzero(masks[i, y0:y1, x0:x1]))
+                count = int(np.count_nonzero(masks[i][y0:y1, x0:x1]))
                 current.append((i, box, count))
                 anchors = [(j, b) for j, b, pixels in recent
                            if pixels >= 2*(b[3]-b[2]) and count < .6*pixels
@@ -107,15 +107,17 @@ def supplement_fading_glyphs(video_path, masks, boxes, shots, area, band, height
     cache = {}
     last_target = max(targets)
     last_decoded = -1
-    frames = read_frames(video_path)
+    frames = read_frames(video_path, lambda i: i in needed or i in targets)
     try:
         for i, full in enumerate(frames):
             last_decoded = i
+            if full is None:
+                continue
             frame = full[band[0]:band[1]]
             for key in needed.get(i, []):
                 x0, x1, y0, y1 = regions[key]
                 crop = frame[y0:y1, x0:x1].copy()
-                mask = masks[i, y0:y1, x0:x1].copy()
+                mask = masks[i][y0:y1, x0:x1].copy()
                 box = targets[key[0]][key[1]][0]
                 template = _template(crop, mask, box[3]-box[2])
                 if template is not None:
@@ -133,10 +135,12 @@ def supplement_fading_glyphs(video_path, masks, boxes, shots, area, band, height
                     _, j, crop, mask = reference
                     x0, x1, y0, y1 = regions[key]
                     extra = fading_mask(frame[y0:y1, x0:x1], crop, mask, box[3]-box[2])
-                    current = masks[i, y0:y1, x0:x1]
+                    full_mask = masks[i]
+                    current = full_mask[y0:y1, x0:x1]
                     added = int(np.count_nonzero((extra > 0) & (current == 0)))
                     if added:
                         current |= extra
+                        masks[i] = full_mask
                         additions += added
                         audit['references'].setdefault(i, []).append(j)
                 if additions:

@@ -22,7 +22,7 @@ Colored or translucent text, moving backgrounds and titles can lead to missed or
 
 ## Install
 
-Use [uv](https://docs.astral.sh/uv/getting-started/installation/) with Python 3.11 or 3.12. Install [FFmpeg](https://ffmpeg.org/download.html) with `libx264` and put both `ffmpeg` and `ffprobe` on PATH. The repository includes FFmpeg binaries for some platforms. Wheels use the system binaries. On first use, LaMa and ProPainter need permission to assemble their weights in the corresponding model directory.
+Use [uv](https://docs.astral.sh/uv/getting-started/installation/) with Python 3.11 or 3.12. Install a current [FFmpeg](https://ffmpeg.org/download.html) with `libx264` and put both `ffmpeg` and `ffprobe` on PATH. The pipeline prefers this pair. The repository includes fallback binaries for some platforms. On first use, LaMa and ProPainter need permission to assemble their weights in the corresponding model directory.
 
 ```bash
 git clone --depth 1 https://github.com/liudunxu/video-subtitle-remover.git
@@ -101,6 +101,8 @@ uv run --no-sync vsr-cli --help
 ```
 
 The regression suite needs no pretrained weights. After changing the pipeline, compare quality, processing time and resource use on real footage. For Glyph, compare `masks_sha256` and `jobs` in the audit JSON.
+
+From a source checkout, run `uv run --no-sync python scripts/benchmark_removal.py --device auto` or use `--device cpu` for a CPU run. The [Glyph benchmark](scripts/benchmark_removal.py) uses real weights on a synthetic clip and reports cold and warm timings, peak memory and image errors including codec loss.
 
 ## Credits and licenses
 

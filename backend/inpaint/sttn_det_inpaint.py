@@ -9,6 +9,7 @@ from backend.inpaint.utils.sttn_utils import STTNInference
 from backend.tools.inpaint_tools import (
     get_inpaint_area_by_mask, get_band_driven_split_h, resize_mask_coverage, resolve_sttn_det_input_size,
 )
+from backend.tools.video_io import original_bands
 
 FEATHER_SIGMA = 2.0
 
@@ -44,7 +45,7 @@ class STTNDetInpaint(STTNInference):
         except (TypeError, ValueError):
             self.band_margin = 40
 
-    def __call__(self, input_frames: List[np.ndarray], input_mask: np.ndarray):
+    def __call__(self, input_frames: List[np.ndarray], input_mask: np.ndarray, *, inplace=False):
         """
         :param input_frames: 原视频帧
         :param mask: 字幕区域mask
@@ -54,12 +55,11 @@ class STTNDetInpaint(STTNInference):
         split_h = min(max(split_h, self.model_input_height), height)
         areas = get_inpaint_area_by_mask(width, height, split_h, input_mask)
         size = (self.model_input_width, self.model_input_height)
-        output = [frame.copy() for frame in input_frames]
-        for y0, y1, _, _ in areas:
+        output = input_frames if inplace else [frame.copy() for frame in input_frames]
+        for y0, y1, frames in original_bands(input_frames, areas, inplace, size):
             # The whole batch shares this mask. Keep thin strokes when downsampling.
             mask = input_mask[y0:y1]
             scaled_mask = resize_mask_coverage(mask, size)
-            frames = [cv2.resize(frame[y0:y1], size) for frame in input_frames]
             predictions = self.inpaint(frames, [scaled_mask] * len(frames))
             core = (mask > 127).astype(np.float32)
             alpha = np.maximum(core, cv2.GaussianBlur(core, (0, 0), FEATHER_SIGMA))[:, :, None]

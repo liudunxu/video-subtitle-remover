@@ -251,6 +251,47 @@ def test_empty_ocr_does_not_load_video_model():
     remover._video_model.assert_not_called()
 
 
+def test_single_frame_propainter_uses_only_lama(monkeypatch):
+    from unittest.mock import Mock
+    from backend.main import SubtitleRemover
+
+    monkeypatch.setattr(config.inpaintMode, 'value', InpaintMode.PROPAINTER)
+    remover = object.__new__(SubtitleRemover)
+    remover.video_path = 'input.mp4'
+    remover.frame_count, remover.mask_size = 1, (40, 80)
+    remover.sub_detector = Mock(decoded_frame_count=1)
+    remover.sub_detector.find_subtitle_frame_no.return_value = {1: [(20, 60, 10, 30)]}
+    remover.sub_detector.split_range_by_scene.return_value = [(1, 1)]
+    remover._video_model = Mock()
+    remover.video_writer, remover.video_cap, remover.lama_inpaint = Mock(), Mock(), Mock()
+    remover.video_cap.read.side_effect = [(True, 1), (False, None)]
+    remover.update_progress = Mock()
+    remover.video_inpaint(Mock())
+    remover._video_model.assert_not_called()
+    remover.lama_inpaint.inpaint.assert_called_once()
+    remover.video_writer.write.assert_called_once_with(remover.lama_inpaint.inpaint.return_value)
+
+
+def test_overlapping_inplace_bands_read_original_pixels(monkeypatch):
+    from backend.inpaint import sttn_det_inpaint
+
+    areas = [(0, 60, 0, 80), (30, 90, 0, 80), (45, 105, 0, 80)]
+    monkeypatch.setattr(sttn_det_inpaint, 'get_inpaint_area_by_mask', lambda *args: areas)
+    model = object.__new__(sttn_det_inpaint.STTNDetInpaint)
+    model.model_input_width, model.model_input_height, model.band_margin = 80, 60, 5
+    frames = [np.full((105, 80, 3), value, np.uint8) for value in (1, 2)]
+    mask = np.full((105, 80), 255, np.uint8)
+
+    def predict(crops, masks):
+        assert all((crop == value).all() for crop, value in zip(crops, (1, 2), strict=True))
+        return [crop + 10 for crop in crops]
+
+    model.inpaint = predict
+    expected = model(frames, mask)
+    assert model(frames, mask, inplace=True) is frames
+    np.testing.assert_array_equal(frames, expected)
+
+
 def test_mixed_resize_preserves_thin_strokes_on_either_axis():
     from backend.tools.inpaint_tools import resize_mask_coverage
 
@@ -324,10 +365,20 @@ def test_sttn_encoder_batches_keep_distant_clean_reference(monkeypatch):
     frames = [np.full((240, 432, 3), i, np.uint8) for i in range(17)]
     masks = [np.zeros((240, 432), np.uint8) for _ in frames]
     masks[0][2, 3] = 255
-    model.inpaint(frames, masks, extra_reference_indices=[16])
-    assert [len(c.args[0]) for c in model.model.encoder.call_args_list] == [16, 1]
+    output = model.inpaint(frames, masks, extra_reference_indices=[16])
+    assert [len(c.args[0]) for c in model.model.encoder.call_args_list] == [4]
+    np.testing.assert_array_equal(output[13], frames[13][:, :, ::-1])
     contexts = [((c.args[0][:, 0, 0, 0]+1)*127.5).round().tolist() for c in model.model.infer.call_args_list]
     assert contexts == [[0, 1, 16], [0, 1, 2, 16]]
+    model.model.reset_mock()
+    masks[0], masks[-1] = masks[-1], masks[0]
+    output = model.inpaint(frames, masks, extra_reference_indices=[6])
+    contexts = [((c.args[0][:, 0, 0, 0]+1)*127.5).round().tolist() for c in model.model.infer.call_args_list]
+    assert contexts == [[14, 15, 16, 0, 6], [15, 16, 0, 6]]
+    model.model.reset_mock()
+    dense = model.inpaint(frames, [masks[-1]] * len(frames))
+    assert [len(c.args[0]) for c in model.model.encoder.call_args_list] == [16, 1]
+    np.testing.assert_array_equal(output[-1], dense[-1])
 
 
 def test_sttn_opaque_core_with_color_and_thin_mask():
@@ -392,6 +443,9 @@ def test_lama_batches_share_padded_masks_and_only_paint_inside():
     assert batches == [4, 1] and not frame.any()
     for edited in output:
         np.testing.assert_array_equal(edited, np.repeat(mask[:, :, None], 3, axis=2))
+    owned = [frame.copy()]
+    assert model(owned, mask, inplace=True) is owned
+    np.testing.assert_array_equal(owned[0], output[0])
 
 
 def test_propainter_pads_small_and_unaligned_bands_without_losing_edges():
@@ -410,6 +464,10 @@ def test_propainter_pads_small_and_unaligned_bands_without_losing_edges():
     mask[-10:, -10:] = 255
     result = model([frame, frame], mask)
     np.testing.assert_array_equal(result[1], np.repeat(mask[:, :, None], 3, axis=2))
+    assert not frame.any()
+    owned = [frame.copy(), frame.copy()]
+    assert model(owned, mask, inplace=True) is owned
+    np.testing.assert_array_equal(owned, result)
 
 
 def test_model_merge_is_lazy_atomic_and_reuses_assembled_weights(tmp_path, monkeypatch):
@@ -433,6 +491,49 @@ def test_model_merge_is_lazy_atomic_and_reuses_assembled_weights(tmp_path, monke
     (root / 'a').write_bytes(b'xy')
     assert model_config.ModelConfig().LAMA_MODEL_DIR == str(root)
     assert target.read_bytes() == b'abc'
+
+
+def test_frame_batch_spills_without_shortening_and_cleans_up_on_failure(monkeypatch):
+    import weakref
+    from unittest.mock import Mock
+    from backend.tools.video_io import FramePrefetcher
+
+    monkeypatch.setattr('backend.tools.hardware_accelerator.available_memory', lambda device: 0)
+    frames = [np.full((4, 8, 3), i, np.uint8) for i in range(3)]
+    cap = Mock()
+    cap.read.side_effect = [(True, f) for f in frames[1:]] + [(False, None)]
+    reader = FramePrefetcher(cap)
+    try:
+        with pytest.raises(RuntimeError, match='model failed'):
+            with reader.batch(5, (4, 8), frames[0]) as batch:
+                np.testing.assert_array_equal(batch, frames)
+                mapping = weakref.ref(batch[0]._mmap)
+                crop = batch[1][:2]
+                batch[1][:] = 10
+                assert (batch[1] == 10).all()
+                raise RuntimeError('model failed')
+        assert (crop == 10).all()
+        del crop
+        assert mapping() is None
+    finally:
+        reader.release()
+
+
+def test_frame_batch_checks_disk_before_spilling(monkeypatch):
+    from unittest.mock import Mock
+    from backend.tools.video_io import FramePrefetcher
+
+    monkeypatch.setattr('backend.tools.hardware_accelerator.available_memory', lambda device: 0)
+    monkeypatch.setattr('shutil.disk_usage', lambda path: Mock(free=0))
+    frame = np.zeros((4, 8, 3), np.uint8)
+    cap = Mock()
+    cap.read.side_effect = [(True, frame), (False, None)]
+    reader = FramePrefetcher(cap)
+    try:
+        with pytest.raises(OSError, match='temporary space'), reader.batch(2, (4, 8), frame):
+            pytest.fail('Insufficient temporary space')
+    finally:
+        reader.release()
 
 
 def test_prefetcher_remembers_eof_and_propagates_decode_errors():

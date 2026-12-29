@@ -132,19 +132,19 @@ class TitleGuardTest(unittest.TestCase):
             capture = Mock()
             capture.get.side_effect = [600, 1000, 25, len(frames)]
             def scan(video, detector, area, band, step, raw, progress, expected, local):
-                raw.write_bytes(masks.tobytes())
+                raw.write_bytes(np.packbits(masks).tobytes())
                 local.update(frames=[], trigger_frames=[])
                 return boxes, [(0, 4), (4, 8)], 8
             def infer(video, actual, jobs, *args):
-                self.assertTrue(actual[:4].any())
-                self.assertFalse(actual[4:].any())
+                self.assertTrue(any(actual[i].any() for i in range(4)))
+                self.assertFalse(any(actual[i].any() for i in range(4, len(actual))))
                 self.assertTrue(all(j['stop'] <= 4 for j in jobs))
                 return [], 'cpu'
             with tempfile.TemporaryDirectory() as tmp, patch.object(pipeline.cv2, 'VideoCapture', return_value=capture), \
                     patch.object(pipeline, '_scan', side_effect=scan), \
-                    patch.object(pipeline, '_read_frames', side_effect=lambda p: (f for f in frames)), \
+                    patch.object(pipeline, '_read_frames', side_effect=lambda p, *args: (f for f in frames)), \
                     patch.object(pipeline, '_infer', side_effect=infer), \
-                    patch.object(pipeline, '_render', return_value=4):
+                    patch.object(pipeline, '_render', return_value=([], 'cpu', 4)):
                 result = pipeline.run_glyph_removal(Path(tmp)/'clip.mp4', self.area,
                     dict(mode=mode, sttn_band_margin=100, ocr_sample_step=1), det, Mock(), Mock(), retry)
                 audit = json.loads(result.with_suffix('.json').read_text())

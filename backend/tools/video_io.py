@@ -1,7 +1,11 @@
 import queue
+import shutil
 import subprocess
+import tempfile
 import threading
+from contextlib import ExitStack, contextmanager
 
+import cv2
 import numpy as np
 
 from .ffmpeg_cli import FFmpegCLI
@@ -10,6 +14,26 @@ from .ffmpeg_cli import FFmpegCLI
 # 单帧解码正常 <100ms（4K 也 <500ms），EOF 挂起时 cap.read() 永不返回。
 # 15s 是 30~100 倍余量，绝不在健康源上误触发，仅在 EOF 挂起时兜底打破死锁。
 _EOF_TIMEOUT = 15
+
+
+def original_bands(frames, areas, inplace, size=None):
+    """Read each band from the original frames, even across overlapping edits."""
+    if not len(frames):
+        return
+
+    def crop(top, bottom, save=False):
+        bands = [frame[top:bottom] for frame in frames]
+        if size is not None:
+            return [cv2.resize(band, size) for band in bands]
+        return [band.copy() for band in bands] if save else bands
+
+    saved = {}
+    for i, (y0, y1, _, _) in enumerate(areas):
+        if inplace:
+            for top, bottom, _, _ in areas[i+1:]:
+                if top < y1 and y0 < bottom and (top, bottom) not in saved:
+                    saved[top, bottom] = crop(top, bottom, save=True)
+        yield y0, y1, saved.pop((y0, y1), None) or crop(y0, y1)
 
 
 class FramePrefetcher:
@@ -68,6 +92,51 @@ class FramePrefetcher:
 
     def get(self, propId):
         return self.cap.get(propId)
+
+    @contextmanager
+    def batch(self, count, shape, first=None):
+        """Keep the temporal window intact and spill only the current batch if needed."""
+        from .hardware_accelerator import memory_limited_batch
+
+        frame_bytes = shape[0] * shape[1] * 3
+        limit = memory_limited_batch('cpu', count, frame_bytes) if count > 1 else 1
+        frames = []
+
+        def store(frame):
+            if frame.shape != (*shape, 3) or frame.dtype != np.uint8:
+                raise RuntimeError('Unexpected frame geometry or dtype while buffering video')
+            file.write(np.ascontiguousarray(frame))
+
+        with ExitStack() as stack:
+            file = None
+            for i in range(count):
+                if i == 0 and first is not None:
+                    frame = first
+                else:
+                    ok, frame = self.read()
+                    if not ok:
+                        break
+                if i == limit:
+                    required = frame_bytes * count
+                    if shutil.disk_usage(tempfile.gettempdir()).free < required:
+                        raise OSError(f'Video batch needs {required} bytes of temporary space')
+                    file = stack.enter_context(tempfile.TemporaryFile())
+                    for buffered in frames:
+                        store(buffered)
+                    del buffered
+                    frames.clear()
+                if file is None:
+                    frames.append(frame)
+                else:
+                    store(frame)
+            if file is not None:
+                file.flush()
+                mapped = np.memmap(file, dtype=np.uint8, mode='r+', shape=(file.tell() // frame_bytes, *shape, 3))
+                frames = list(mapped)
+                # Let NumPy unmap after the last view, including on model exceptions.
+                del mapped
+                stack.callback(frames.clear)
+            yield frames
 
     def stop(self):
         """停止预读取，不释放底层 video_cap。"""

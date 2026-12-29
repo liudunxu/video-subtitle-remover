@@ -130,6 +130,46 @@ class SubAreaMarginTest(unittest.TestCase):
 
 
 class RemovalAreaRoutingTest(unittest.TestCase):
+    def test_automatic_area_spreads_hits_across_video_before_stopping(self):
+        import numpy as np
+
+        frame = np.zeros((800, 180, 3), np.uint8)
+        for options, count in [({}, 8), ({"early_stop_hit_frames": 3}, 3),
+                               ({"sample_count": 12, "early_stop_hit_frames": 0}, 12)]:
+            payload = {"_uploaded_video_path": __file__, "detect_options": options}
+            with (
+                self.subTest(options=options),
+                patch("cv2.VideoCapture") as capture,
+                patch("backend.tools.subtitle_detect.SubtitleDetect.detect_subtitle") as ocr,
+                patch.object(api, "_run_subtitle_remover", side_effect=api.RequestError(422, "model boundary")) as run,
+            ):
+                cap = capture.return_value
+                cap.get.side_effect = [240, 25, 180, 800]
+                cap.read.return_value = (True, frame)
+                # Opening titles occupy a different band from the later dialogue.
+                ocr.side_effect = lambda crop: [(20, 160, 20, 50) if cap.set.call_args.args[1] < 80
+                                               else (20, 160, 300, 330)]
+                with self.assertRaisesRegex(api.RequestError, "model boundary"):
+                    api._process_removal(payload, "test", None, 0, "test", Mock())
+                sampled = [c.args[1] for c in cap.set.call_args_list]
+                self.assertEqual(ocr.call_count, count)
+                self.assertEqual({index // 80 for index in sampled}, {0, 1, 2})
+                self.assertGreaterEqual(run.call_args.args[1][1], 682)
+
+    def test_automatic_area_checks_remaining_samples_once_if_too_few_hits(self):
+        import numpy as np
+
+        options = api._normalize_detect_options({"sample_count": 8, "early_stop_hit_frames": 3})
+        with patch("cv2.VideoCapture") as capture, patch(
+            "backend.tools.subtitle_detect.SubtitleDetect.detect_subtitle", return_value=[]
+        ):
+            cap = capture.return_value
+            cap.get.side_effect = [80, 25, 180, 100]
+            cap.read.return_value = (True, np.zeros((100, 180, 3), np.uint8))
+            result = api._run_subtitle_area_detection("sample.mp4", None, options, for_removal=True)
+            self.assertCountEqual(result["frames_sampled"], api._sample_frame_numbers(80, 8))
+            self.assertIsNone(result["sub_area"])
+
     def test_glyph_auto_area_is_full_width_but_explicit_and_legacy_stay_unchanged(self):
         detected = [831, 1871, 108, 1066]
         explicit = [1400, 1600, 100, 980]
@@ -364,6 +404,34 @@ class RemovalExecutionTest(unittest.TestCase):
             self.assertEqual(api._run_post_verify_blur("test.mp4", None, options), Path("test.mp4"))
             cap.grab.assert_not_called()
             cap.release.assert_called_once()
+
+    def test_verification_retries_ocr_once_and_distinguishes_failure_from_empty(self):
+        import numpy as np
+
+        error = RuntimeError("private details")
+        for results, success in [([[]], True), ([error, []], True), ([error, error], False), ([], False)]:
+            with (
+                self.subTest(results=results),
+                patch("cv2.VideoCapture") as capture,
+                patch("backend.tools.subtitle_detect.SubtitleDetect") as detector,
+                patch("builtins.print") as log,
+            ):
+                cap = capture.return_value
+                cap.get.side_effect = [25, 24, 16, 1]
+                cap.grab.side_effect = [True, False] if results else [False]
+                cap.retrieve.return_value = True, np.zeros((16, 24, 3), np.uint8)
+                detect = detector.return_value.detect_subtitle
+                detect.side_effect = results
+                if success:
+                    self.assertEqual(api._run_post_verify_blur("in.mp4", None, {}), Path("in.mp4"))
+                else:
+                    with self.assertRaises(api.RequestError) as caught:
+                        api._run_post_verify_blur("in.mp4", None, {})
+                    self.assertEqual(caught.exception.status, HTTPStatus.INTERNAL_SERVER_ERROR)
+                    self.assertNotIn("private details", str(caught.exception))
+                self.assertEqual(detect.call_count, len(results))
+                self.assertNotIn("private details", str(log.call_args_list))
+                cap.release.assert_called_once()
 
     def test_residual_cleanup_does_not_rescan_after_final_pass(self):
         from contextlib import nullcontext

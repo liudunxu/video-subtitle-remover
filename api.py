@@ -212,6 +212,8 @@ def _get_job_progress(job_id):
 
 def _clear_gpu_cache():
     """Try to release GPU memory after a failed run to reduce fragmentation."""
+    from backend.inpaint import model_cache
+    model_cache.clear()
     try:
         import paddle
         if paddle.device.is_compiled_with_cuda():
@@ -1692,25 +1694,32 @@ def _run_post_verify_blur(video_path, area, options, progress_callback=None, sta
     # 坐标），传 sub_area=area 会把所有检测框错杀（crop 局部坐标几乎必然
     # 落在全帧 area 之外）。检测本来就在 crop 内跑，下游 blur 也会钳回
     # area 内，无需检测器再过滤一次。
-    detector = SubtitleDetect(str(video_path), sub_area=None, ocr_sample_step=sample_every, **det_args)
+    retries = 0
 
     def detect(frame):
+        nonlocal retries
         crop = frame[ay_min:ay_max, ax_min:ax_max]
         if not crop.size:
-            return []
-        try:
-            coords = detector.detect_subtitle(crop)
-        except Exception:
-            return None  # Retry failures if a nearby sample hits.
+            raise RequestError(HTTPStatus.INTERNAL_SERVER_ERROR, "verify_blur: empty OCR crop")
+        for attempt in range(2):
+            try:
+                coords = detector.detect_subtitle(crop)
+                break
+            except Exception as exc:
+                if attempt:
+                    raise RequestError(HTTPStatus.INTERNAL_SERVER_ERROR, "verify_blur: OCR failed after retry") from exc
+                retries += 1
+                if retries == 1:
+                    print(f"WARN: post_verify_blur: retrying OCR after {type(exc).__name__}")
         return [(x0, x1, y0, y1) for x0, x1, y0, y1 in coords if 0 <= x0 < x1 and 0 <= y0 < y1]
 
     # Phase 1: keep successful samples, including empty results.
     _report(0.0, "ocr_sampling")
     sampled_hits = []
     sampled_coords = {}
-    sampled_count = 0
     frame_no = 0
     try:
+        detector = SubtitleDetect(str(video_path), sub_area=None, ocr_sample_step=sample_every, **det_args)
         while src_cap.grab():
             frame_no += 1
             if frame_no % 20 == 0:
@@ -1720,21 +1729,22 @@ def _run_post_verify_blur(video_path, area, options, progress_callback=None, sta
             ok, frame = src_cap.retrieve()
             if not ok or frame is None:
                 raise RuntimeError(f"Failed to retrieve verification frame {frame_no}")
-            sampled_count += 1
             coords = detect(frame)
-            if coords is not None:
-                sampled_coords[frame_no] = coords
+            sampled_coords[frame_no] = coords
             if coords:
                 sampled_hits.append(frame_no)
     finally:
         src_cap.release()
     frame_count = frame_no
+    sampled_count = len(sampled_coords)
+    if not sampled_count:
+        raise RequestError(HTTPStatus.INTERNAL_SERVER_ERROR, "verify_blur: no frames decoded")
 
     # Summary diagnostic: total sampled frames, total hits, ratio
     print(
         f"DEBUG: post_verify_blur Phase 1 summary: "
-        f"sampled={sampled_count}, hits={len(sampled_hits)}, "
-        f"hit_ratio={100.0 * len(sampled_hits) / max(1, sampled_count):.1f}%"
+        f"sampled={sampled_count}, hits={len(sampled_hits)}, retries={retries}, "
+        f"hit_ratio={100.0 * len(sampled_hits) / sampled_count:.1f}%"
     )
 
     if not sampled_hits:
@@ -1775,7 +1785,7 @@ def _run_post_verify_blur(video_path, area, options, progress_callback=None, sta
             if frame_no in candidate_set:
                 coords = sampled_coords.get(frame_no)
                 if coords is None:
-                    coords = detect(frame) or []
+                    coords = detect(frame)
                 # Aggregate area floor: drop frames whose total bbox area
                 # is below a "this is just noise" threshold. 2% balances:
                 # - real residual subtitles easily clear it (typical
@@ -2327,15 +2337,17 @@ def _start_progress_poller(remover, phase, scale_end, progress_callback, poll_in
 
 
 def _run_subtitle_remover(video_path, area, options, refine_area=None, progress_callback=None):
+    from backend.inpaint.model_cache import model_session
     _patch_numpy_compat()
-    if options.get("mask_strategy") == "glyph":
-        return _run_glyph_remover(video_path, area, options, progress_callback), False
-    from backend import config
-    old_values = _apply_config_options(config, options)
-    try:
-        return _run_rectangle_remover(video_path, area, options, refine_area, progress_callback)
-    finally:
-        _restore_config_options(config, old_values)
+    with model_session():
+        if options.get("mask_strategy") == "glyph":
+            return _run_glyph_remover(video_path, area, options, progress_callback), False
+        from backend import config
+        old_values = _apply_config_options(config, options)
+        try:
+            return _run_rectangle_remover(video_path, area, options, refine_area, progress_callback)
+        finally:
+            _restore_config_options(config, old_values)
 
 
 def _run_rectangle_remover(video_path, area, options, refine_area, progress_callback):
@@ -3054,7 +3066,7 @@ def _detection_roi(frame, width, height, area, options):
     return 0, top, width, bottom
 
 
-def _run_subtitle_area_detection(video_path, area, options):
+def _run_subtitle_area_detection(video_path, area, options, *, for_removal=False):
     _patch_numpy_compat()
     import cv2
     from backend.tools.subtitle_detect import SubtitleDetect
@@ -3100,6 +3112,12 @@ def _run_subtitle_area_detection(video_path, area, options):
         width = int(video_cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
         height = int(video_cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
         frame_numbers = _sample_frame_numbers(frame_count, sample_count)
+        if for_removal and 1 < early_stop_hit_frames < len(frame_numbers):
+            # Spread the first pass across the video. Keep all remaining samples for sparse subtitles.
+            last = len(frame_numbers) - 1
+            priority = {frame_numbers[round(i * last / (early_stop_hit_frames - 1))]
+                        for i in range(early_stop_hit_frames)}
+            frame_numbers.sort(key=lambda frame_no: frame_no not in priority)
         # sub_area=None 是有意的：detect_subtitle 的 sub_area 过滤在全帧
         # 坐标系下比较，而这里喂给它的是 ROI 裁剪帧（crop 局部坐标），传
         # sub_area=area 会把检测框全部错杀。区域过滤改为在下方还原到全帧
@@ -3281,7 +3299,7 @@ def _process_removal(payload, job_id, job_dir, started_at, request_id, make_down
             if not detect_options.get("_sample_count_explicit"):
                 detect_options["sample_count"] = 48
             with PROCESS_LOCK:
-                area_detect = _run_subtitle_area_detection(source_path, None, detect_options)
+                area_detect = _run_subtitle_area_detection(source_path, None, detect_options, for_removal=True)
             if area_detect.get("sub_area"):
                 area = tuple(int(v) for v in area_detect["sub_area"])
                 # Sparse area samples can miss longer horizontal lines.

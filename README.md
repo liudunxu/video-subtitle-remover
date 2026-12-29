@@ -22,7 +22,7 @@
 
 ## 安装
 
-使用 [uv](https://docs.astral.sh/uv/getting-started/installation/) 和 Python 3.11 或 3.12。请安装带 `libx264` 的 [FFmpeg](https://ffmpeg.org/download.html)，确保 `ffmpeg` 和 `ffprobe` 都在 PATH。源码仓库附带部分平台的 FFmpeg，wheel 使用系统版本。首次使用 LaMa 或 ProPainter 时会在对应模型目录内合并权重分片，需要写权限。
+使用 [uv](https://docs.astral.sh/uv/getting-started/installation/) 和 Python 3.11 或 3.12。请安装带 `libx264` 的新版 [FFmpeg](https://ffmpeg.org/download.html)，确保 `ffmpeg` 和 `ffprobe` 都在 PATH。程序优先使用这对系统工具，源码仓库附带部分平台的备用二进制文件。首次使用 LaMa 或 ProPainter 时会在对应模型目录内合并权重分片，需要写权限。
 
 ```bash
 git clone --depth 1 https://github.com/liudunxu/video-subtitle-remover.git
@@ -101,6 +101,8 @@ uv run --no-sync vsr-cli --help
 ```
 
 标准回归无需加载预训练权重。改动擦除流程后，请另用真实视频对照画质、耗时与资源占用。Glyph 可同时比较审计中的 `masks_sha256` 与 `jobs`。
+
+需要量化对比时，在源码目录运行 `uv run --no-sync python scripts/benchmark_removal.py --device auto`。改为 `--device cpu` 可测纯 CPU。该[合成视频基准](docs/architecture.md#可重复的-glyph-基准)会加载真实权重，报告冷启动、后续运行、内存峰值和画面误差。
 
 ## 来源与许可
 

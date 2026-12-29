@@ -149,7 +149,7 @@ def protect_opening_title(video_path, masks, boxes, shots, area, band, height, f
         return audit
     local = (area[0]-band[0], area[1]-band[0], area[2], area[3])
     pending, previous, last = {}, None, -1
-    frames = read_frames(video_path)
+    frames = read_frames(video_path, targets.__contains__)
     try:
         for i, source in enumerate(frames):
             last = i

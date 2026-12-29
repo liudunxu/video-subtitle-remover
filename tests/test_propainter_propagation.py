@@ -30,6 +30,19 @@ class ProPainterPropagationTest(unittest.TestCase):
                 self.assertTrue(torch.equal(output, torch.ones_like(frames)))
                 self.assertEqual(remaining.count_nonzero().item(), 0)
 
+    def test_image_propagation_only_stacks_final_outputs(self):
+        with torch.no_grad():
+            frames = torch.randn(1, 4, 3, 8, 8)
+            masks = torch.zeros(1, 4, 1, 8, 8)
+            masks[:, 1:3, :, 2:6, 2:6] = 1
+            flows = torch.zeros(1, 3, 2, 8, 8)
+            expected = self.module(frames, flows, flows, masks, 'nearest')[2:]
+            with patch('torch.stack', wraps=torch.stack) as stack:
+                actual = self.module(frames, flows, flows, masks, 'nearest', final_only=True)
+            self.assertEqual(sum(c.kwargs.get('dim') == 1 for c in stack.call_args_list), 2)
+            for result, baseline in zip(actual, expected, strict=True):
+                self.assertTrue(torch.equal(result, baseline))
+
     def test_inconsistent_flows_leave_holes_for_network(self):
         for target in (0, 1):
             with self.subTest(target=target), torch.no_grad():

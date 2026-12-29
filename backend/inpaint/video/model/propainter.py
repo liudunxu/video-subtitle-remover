@@ -105,7 +105,7 @@ class BidirectionalPropagation(nn.Module):
         # return mask.float()
         return mask.to(mask)
 
-    def forward(self, x, flows_forward, flows_backward, mask, interpolation='bilinear'):
+    def forward(self, x, flows_forward, flows_backward, mask, interpolation='bilinear', *, final_only=False):
         """
         x shape : [b, t, c, h, w]
         return [b, t, c, h, w]
@@ -141,6 +141,9 @@ class BidirectionalPropagation(nn.Module):
             for i, idx in enumerate(frame_idx):
                 feat_current = feats[cache_list[p_i]][idx]
                 mask_current = masks[cache_list[p_i]][idx]
+                if p_i and final_only and not self.learnable:
+                    # The forward pass consumes each backward result exactly once.
+                    feats['backward_1'][idx] = masks['backward_1'][idx] = None
 
                 if i == 0:
                     feat_prop = feat_current
@@ -180,15 +183,17 @@ class BidirectionalPropagation(nn.Module):
                 feats[module_name] = feats[module_name][::-1]
                 masks[module_name] = masks[module_name][::-1]
 
+        if final_only and not self.learnable:
+            return torch.stack(feats['forward_1'], dim=1), torch.stack(masks['forward_1'], dim=1)
+
         outputs_b = torch.stack(feats['backward_1'], dim=1).view(-1, c, h, w)
         outputs_f = torch.stack(feats['forward_1'], dim=1).view(-1, c, h, w)
 
         if self.learnable:
             mask_in = mask.view(-1, 2, h, w)
-            masks_b, masks_f = None, None
+            masks_f = None
             outputs = self.fuse(torch.cat([outputs_b, outputs_f, mask_in], dim=1)) + x.view(-1, c, h, w)
         else:
-            masks_b = torch.stack(masks['backward_1'], dim=1)
             masks_f = torch.stack(masks['forward_1'], dim=1)
             outputs = outputs_f
 
@@ -317,9 +322,8 @@ class InpaintGenerator(BaseNetwork):
         self.print_network()
 
     def img_propagation(self, masked_frames, completed_flows, masks, interpolation='nearest'):
-        _, _, prop_frames, updated_masks = self.img_prop_module(masked_frames, completed_flows[0], completed_flows[1],
-                                                                masks, interpolation)
-        return prop_frames, updated_masks
+        return self.img_prop_module(masked_frames, completed_flows[0], completed_flows[1],
+                                    masks, interpolation, final_only=True)
 
     def forward(self, masked_frames, completed_flows, masks_in, masks_updated, num_local_frames,
                 interpolation='bilinear', t_dilation=2, output_indices=None):

@@ -32,7 +32,7 @@ class FadeTest(unittest.TestCase):
     def run_fade(self, frames, masks, boxes, shots=None, area=None, excluded=()):
         return supplement_fading_glyphs('clip', masks, boxes, shots or [(0, len(boxes))],
             area or self.area, self.band, 1000, 25, excluded,
-            lambda path: (f for f in frames), Mock())
+            lambda path, needed: (f if needed(i) else None for i, f in enumerate(frames)), Mock())
 
     def test_fade_recovered_but_false_ocr_on_blank_stays_empty(self):
         frames, masks, boxes = self.case()
@@ -133,7 +133,7 @@ class FadeTest(unittest.TestCase):
     def test_truncated_decode_fails_and_generator_is_closed(self):
         frames, masks, boxes = self.case()
         closed = []
-        def read(path):
+        def read(path, needed):
             try:
                 yield from frames[:4]
             finally:
@@ -158,7 +158,7 @@ class FadeTest(unittest.TestCase):
             capture = Mock()
             capture.get.side_effect = [600, 1000, 25, 6]
             def scan(video, det, area, band, step, raw, progress, expected, local):
-                raw.write_bytes(masks.tobytes())
+                raw.write_bytes(np.packbits(masks).tobytes())
                 local.update(frames=[], trigger_frames=[])
                 return boxes, [(0, 6)], 6
             def guard(video, actual, *args):
@@ -170,9 +170,9 @@ class FadeTest(unittest.TestCase):
                 return [], 'cpu'
             with tempfile.TemporaryDirectory() as tmp, patch.object(p.cv2, 'VideoCapture', return_value=capture), \
                     patch.object(p, '_scan', side_effect=scan), \
-                    patch.object(p, '_read_frames', side_effect=lambda path: (f for f in frames)), \
+                    patch.object(p, '_read_frames', side_effect=lambda path, *args: (f for f in frames)), \
                     patch.object(p, 'protect_background_titles', side_effect=guard), \
-                    patch.object(p, '_infer', side_effect=infer), patch.object(p, '_render', return_value=5):
+                    patch.object(p, '_infer', side_effect=infer), patch.object(p, '_render', return_value=([], 'cpu', 5)):
                 result = p.run_glyph_removal(Path(tmp)/'clip.mp4', self.area,
                     dict(mode=mode, sttn_band_margin=100, ocr_sample_step=1), Mock(), Mock(), Mock())
                 audit = json.loads(result.with_suffix('.json').read_text())

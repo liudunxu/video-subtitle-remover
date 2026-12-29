@@ -1,9 +1,24 @@
 """Shared STTN inference. Training transforms live in tools/train."""
+import time
+from weakref import WeakKeyDictionary
+
 import numpy as np
 import torch
 
 from backend.config import config
+from backend.inpaint.model_cache import load_weights
 from backend.tools.hardware_accelerator import memory_limited_batch
+
+# One observation per live layer. Never retain weights or input tensors.
+_batch_limits = WeakKeyDictionary()
+
+
+def _batch_time(device):
+    if device.type == 'cuda':
+        torch.cuda.synchronize(device)
+    elif device.type == 'mps':
+        torch.mps.synchronize()
+    return time.perf_counter()
 
 
 def frames_to_tensor(frames, device):
@@ -17,17 +32,41 @@ def frame_batches(layer, frames, pixels, *, decode=False):
     # The CPU decoder's full-resolution convolutions need larger workspaces.
     count = 4 if decode and frames.device.type == 'cpu' else 16
     # Allow for FP32 feature maps, upsampling and convolution workspaces.
-    limit = memory_limited_batch(frames.device, (count * 432 * 240) // pixels,
-                                 pixels * (1024 if decode else 256))
+    maximum = max(1, (count * 432 * 240) // pixels)
+    limit = memory_limited_batch(frames.device, maximum, pixels * (1024 if decode else 256))
+    key = (frames.device, frames.dtype, frames.shape[1:], pixels, decode)
+    previous, tested, ceiling = _batch_limits.get(layer, (None, 0, 0))
+    full = limit
+    measure_at = None
+    if previous == key and limit <= tested:
+        limit = min(limit, ceiling)
+    elif frames.device.type in ('cpu', 'cuda', 'mps') and limit >= 2 and len(frames) >= 3 * limit:
+        # Warm each size on real frames, then time the next batch of that size.
+        measure_at = limit
     start = 0
     while start < len(frames):
         stop = min(len(frames), start + limit)
         try:
+            if start == measure_at:
+                before = _batch_time(frames.device)
             batch = layer(frames[start:stop])
+            if start == measure_at:
+                per_frame = (_batch_time(frames.device) - before) / limit
+                if limit == full:
+                    full_time = per_frame
+                    limit = full // 2
+                    measure_at = stop + limit
+                else:
+                    if per_frame >= full_time * .9:
+                        limit = full
+                    _batch_limits[layer] = key, full, limit
+                    measure_at = None
         except torch.cuda.OutOfMemoryError:
             if stop - start == 1:
                 raise
             limit = (stop - start) // 2
+            _batch_limits[layer] = key, maximum, limit
+            measure_at = None
             continue
         if start == 0 and stop == len(frames):
             return batch
@@ -42,9 +81,13 @@ def frame_batches(layer, frames, pixels, *, decode=False):
 class STTNInference:
     def __init__(self, device, model_path, generator):
         self.device = device
-        self.model = generator(init_weights=False)
-        self.model.load_state_dict(torch.load(model_path, map_location='cpu')['netG'])
-        self.model.to(device).eval()
+
+        def load():
+            model = generator(init_weights=False)
+            model.load_state_dict(torch.load(model_path, map_location='cpu')['netG'])
+            return model.to(device).eval()
+
+        self.model = load_weights(device, generator, [model_path], load)
         self.neighbor_stride = config.sttnNeighborStride.value
         self.ref_length = config.sttnReferenceLength.value
 
@@ -69,21 +112,33 @@ class STTNInference:
                 return [frame[:, :, ::-1] for frame in frames]
         else:
             active = [True] * length
-        inputs = frames_to_tensor(frames, self.device)
+        # Encode only frames that an active neighborhood or its references use.
+        windows = []
+        needed = refs.copy()
+        stride = self.neighbor_stride
+        for center in range(0, length, stride):
+            neighbors = range(max(0, center-stride), min(length, center+stride+1))
+            targets = [i for i in neighbors if active[i]]
+            if targets:
+                windows.append((neighbors, targets))
+                needed.update(neighbors)
+        selected = sorted(needed) if len(needed) < length else None
+        if selected:
+            positions = {i: k for k, i in enumerate(selected)}
+        inputs = frames_to_tensor([frames[i] for i in selected] if selected else frames, self.device)
         if masks is not None:
-            inputs.masked_fill_(torch.from_numpy(holes).to(self.device)[:, None], 0)
+            mask = holes[selected] if selected else holes
+            inputs.masked_fill_(torch.from_numpy(mask).to(self.device)[:, None], 0)
+            del mask
             holes = np.broadcast_to(holes, (length, *holes.shape[1:]))
         pixels = inputs.size(2) * inputs.size(3)
         feats = frame_batches(self.model.encoder, inputs, pixels)
         del inputs
         output = [None if active[i] else frames[i][:, :, ::-1] for i in range(length)]
-        stride = self.neighbor_stride
-        for center in range(0, length, stride):
-            neighbors = range(max(0, center-stride), min(length, center+stride+1))
-            targets = [i for i in neighbors if active[i]]
-            if not targets:
-                continue
+        for neighbors, targets in windows:
             indices = list(neighbors) + sorted(refs.difference(neighbors))
+            if selected:
+                indices = [positions[i] for i in indices]
             context = feats if len(neighbors) == length else feats[indices]
             pred = self.model.infer(context)
             del context

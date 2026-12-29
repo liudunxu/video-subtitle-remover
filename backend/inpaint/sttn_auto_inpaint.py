@@ -6,7 +6,7 @@ from backend.inpaint.sttn.auto_sttn import InpaintGenerator
 from backend.inpaint.utils.sttn_utils import STTNInference
 from backend.tools.hardware_accelerator import prefetch_limit
 from backend.tools.inpaint_tools import get_band_driven_split_h, get_inpaint_area_by_mask, is_frame_number_in_ab_sections
-from backend.tools.video_io import FramePrefetcher
+from backend.tools.video_io import FramePrefetcher, original_bands
 
 
 class STTNAutoInpaint(STTNInference):
@@ -36,26 +36,20 @@ class STTNAutoInpaint(STTNInference):
         index = 0
         try:
             while True:
-                batch, selected = [], []
-                for _ in range(limit):
-                    ok, frame = reader.read()
-                    if not ok:
+                with reader.batch(limit, mask.shape) as batch:
+                    if not batch:
                         break
-                    batch.append(frame)
-                    if is_frame_number_in_ab_sections(index, remover.ab_sections):
-                        selected.append(frame)
-                    index += 1
-                if not batch:
-                    break
-                if selected:
-                    for y0, y1, _, _ in areas:
-                        crops = [cv2.resize(frame[y0:y1], (640, 120)) for frame in selected]
+                    selected = [f for i, f in enumerate(batch, index)
+                                if is_frame_number_in_ab_sections(i, remover.ab_sections)]
+                    index += len(batch)
+                    for y0, y1, crops in original_bands(selected, areas, True, (640, 120)):
                         for frame, prediction in zip(selected, self.inpaint(crops), strict=True):
                             fill = cv2.resize(prediction, (width, y1-y0))
                             fill = cv2.cvtColor(fill.astype('uint8', copy=False), cv2.COLOR_RGB2BGR)
                             cv2.copyTo(fill, mask[y0:y1], frame[y0:y1])
-                for frame in batch:
-                    remover.video_writer.write(frame)
-                remover.update_progress(tbar, len(batch))
+                    for frame in batch:
+                        remover.video_writer.write(frame)
+                    remover.update_progress(tbar, len(batch))
+                    del batch, selected, frame
         finally:
             reader.stop()

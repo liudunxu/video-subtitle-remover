@@ -23,7 +23,7 @@ def transition_candidates(masks, boxes, shots, area, height, fps, excluded=()):
 
     def count(i):
         if i not in counts:
-            counts[i] = int(np.count_nonzero(masks[i, ay0:ay1, ax0:ax1]))
+            counts[i] = int(np.count_nonzero(masks[i][ay0:ay1, ax0:ax1]))
         return counts[i]
 
     def stable(i):
@@ -169,7 +169,8 @@ def supplement_transition_glyphs(video_path, masks, boxes, shots, area, band, he
     if not events:
         return audit
     index, cache, last_decoded = 0, {}, -1
-    stream = read_frames(video_path)
+    needed = {i for left, right, targets in events for i in (left, right, *targets)}
+    stream = read_frames(video_path, needed.__contains__)
     try:
         for i, frame in enumerate(stream):
             last_decoded = i

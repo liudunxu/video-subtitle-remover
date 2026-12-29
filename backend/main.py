@@ -109,15 +109,16 @@ class SubtitleRemover:
         boxes = detector.find_subtitle_frame_no(sub_remover=self)
         if not boxes:
             raise ValueError('未检测到任何字幕，请检查文件和选区')
-        if model is None:
-            model = self._video_model()
         intervals = detector.find_continuous_ranges_with_same_mask(boxes)
         mode = config.inpaintMode.value
         propainter = mode == InpaintMode.PROPAINTER
+        inplace = model is None and mode != InpaintMode.OPENCV
         if propainter:
             intervals = detector.split_range_by_scene(intervals, detector.get_scene_div_frame_no(self.video_path))
             limit = config.propainterMaxLoadNum.value
         else:
+            if model is None:
+                model = self._video_model()
             intervals = expand_frame_ranges(intervals, config.subtitleTimelineBackwardFrameCount.value,
                                             config.subtitleTimelineForwardFrameCount.value)
             intervals = detector.filter_and_merge_intervals(intervals, config.sttnReferenceLength.value)
@@ -153,24 +154,23 @@ class SubtitleRemover:
                     ))
                 mask = create_mask(self.mask_size, coords)
                 for chunk in batch_generator(numbers, limit):
-                    batch = []
-                    for i in chunk:
-                        if i != index:
-                            ok, frame = reader.read()
-                            if not ok:
-                                raise RuntimeError(f'Incomplete video while reading frame {i}')
-                            index = i
-                        batch.append(frame)
-                    if propainter and len(batch) == 1:
-                        results = [self.lama_inpaint.inpaint(batch[0], mask)]
-                    else:
-                        results = model(batch, mask)
-                    if len(results) != len(batch):
-                        raise RuntimeError('Model returned incomplete video frames')
-                    for result in results:
-                        self.video_writer.write(result)
-                    self.update_progress(tbar, len(batch))
-                    del batch, results
+                    first = frame if chunk[0] == index else None
+                    with reader.batch(len(chunk), self.mask_size, first) as batch:
+                        if len(batch) != len(chunk):
+                            raise RuntimeError(f'Incomplete video while reading frame {chunk[len(batch)]}')
+                        index = chunk[-1]
+                        if propainter and len(batch) == 1:
+                            results = [self.lama_inpaint.inpaint(batch[0], mask)]
+                        else:
+                            if model is None:
+                                model = self._video_model()
+                            results = model(batch, mask, inplace=True) if inplace else model(batch, mask)
+                        if len(results) != len(batch):
+                            raise RuntimeError('Model returned incomplete video frames')
+                        for result in results:
+                            self.video_writer.write(result)
+                        self.update_progress(tbar, len(batch))
+                        del batch, results, result
         finally:
             reader.stop()
         if index != getattr(detector, 'decoded_frame_count', index):

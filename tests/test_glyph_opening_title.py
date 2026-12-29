@@ -39,7 +39,7 @@ class OpeningTitleTest(unittest.TestCase):
         detector.detect_subtitle.return_value = found
         audit = protect_opening_title('video', masks, [primary or self.titles]*len(masks),
             shots or [(0, len(masks))], area or self.area, self.band, 1000, 25,
-            detector, set(excluded), lambda _: (f for f in frames), Mock())
+            detector, set(excluded), lambda _, needed: (f if needed(i) else None for i, f in enumerate(frames)), Mock())
         return audit, detector
 
     def test_static_title_without_subtitle_is_preserved(self):
@@ -133,7 +133,7 @@ class OpeningTitleTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             protect_opening_title('video', masks, [self.titles]*5, [(0, 5)],
                 self.area, self.band, 1000, 25, detector, set(),
-                lambda _: (f for f in frames), Mock())
+                lambda _, needed: (f for f in frames), Mock())
         np.testing.assert_array_equal(masks, before)
 
 
@@ -154,17 +154,17 @@ class OpeningTitleTest(unittest.TestCase):
             retry = Mock()
             retry.detect_subtitle.return_value = self.titles
             def scan(video, detector, area, band, step, output, progress, expected, local):
-                output.write_bytes(final_raw.tobytes())
+                output.write_bytes(np.packbits(final_raw).tobytes())
                 local.update(frames=[], trigger_frames=[])
                 return boxes, [(0, 5), (5, 8)], 8
             def infer(video, actual, jobs, *args):
-                self.assertFalse(actual[:5].any())
-                self.assertTrue(actual[5:].any())
+                self.assertFalse(any(actual[i].any() for i in range(5)))
+                self.assertTrue(any(actual[i].any() for i in range(5, len(actual))))
                 return [], 'cpu'
             replacements = {
                 '_scan': scan,
-                '_read_frames': lambda _: (f for f in frames),
-                '_retry_short_lines': Mock(return_value=dict(updated_frames=[])),
+                '_read_frames': lambda _, *args: (f for f in frames),
+                '_retry_short_lines': Mock(return_value=dict(updated_frames=[], ocr_calls=0)),
                 '_retry_narrow_lines': Mock(return_value=dict(frames=[], regions={}, ocr_calls=0)),
                 '_recover_local_gaps': Mock(return_value=[]),
                 '_retry_shrunk_lines': Mock(return_value=dict(frames=[], updated_frames=[])),
@@ -175,7 +175,7 @@ class OpeningTitleTest(unittest.TestCase):
                 'supplement_transition_glyphs': Mock(return_value=dict(updated_frames=[])),
                 'protect_background_titles': Mock(return_value=dict(ocr_calls=0)),
                 '_infer': infer,
-                '_render': Mock(return_value=3),
+                '_render': Mock(return_value=([], 'cpu', 3)),
             }
             with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
                 stack.enter_context(patch.object(pipeline.cv2, 'VideoCapture', return_value=capture))
