@@ -173,6 +173,8 @@ class FFmpegVideoWriter:
             '-pix_fmt', 'bgr24',
             '-r', str(fps),
             '-i', '-',
+            # Default swscale rounding lowers Y, U and V by about 0.5 on average.
+            '-sws_flags', 'bicubic+accurate_rnd',
             '-c:v', 'libx264',
             '-pix_fmt', 'yuv420p',
             '-crf', str(crf),

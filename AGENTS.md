@@ -91,6 +91,7 @@ python scripts/vast_ai_manager.py logs "${INSTANCE_ID:?请先设置实例 ID}"
 - 每个实际执行的后处理只编码一次，零改动直接沿用上游文件；音频回灌复制视频流。
 - FFmpeg 失败必须使任务失败，不能静默返回无声或缺帧结果。
 - Glyph 最终直接以 H.264 CRF 18 / fast 编码，不引入高码率中间文件再编码；输出为 CFR。
+- BGR 帧交给 FFmpeg 时保留 `-sws_flags bicubic+accurate_rnd`；默认舍入会让整帧 Y、U、V 平均低约 0.5。
 
 ## 5. Glyph 与模型不变量
 

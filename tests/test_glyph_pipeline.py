@@ -533,6 +533,26 @@ class StrictWriterTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             writer.write(np.zeros((2, 2, 3), np.uint8))
 
+    def test_encoder_does_not_shift_colors(self):
+        import av
+        from backend.tools.video_io import FFmpegVideoWriter
+        colors = np.random.default_rng(0).integers(40, 216, (24, 3), dtype=np.uint8)  # BGR, away from clipping.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp)/'colors.mp4')
+            writer = FFmpegVideoWriter(path, 25, (64, 36), crf=0)
+            for color in colors:
+                writer.write(np.full((36, 64, 3), color, np.uint8))
+            writer.release()
+            with av.open(path) as container:
+                planes = [frame.to_ndarray() for frame in container.decode(video=0)]
+        self.assertEqual(len(planes), len(colors))
+        b, g, r = colors.T.astype(float)
+        exact = np.stack([16+219*(.299*r+.587*g+.114*b)/255, 128+224*(-.168736*r-.331264*g+.5*b)/255,
+                          128+224*(.5*r-.418688*g-.081312*b)/255], axis=1)
+        stored = np.array([[p[:36].mean(), p[36:45].mean(), p[45:].mean()] for p in planes])
+        # Default swscale rounding sat about 0.5 below BT.601 on Y, U and V.
+        self.assertLess(np.abs((stored-exact).mean(axis=0)).max(), .25)
+
     def test_prefer_installed_ffmpeg_pair_over_legacy_binaries(self):
         from backend.tools.ffmpeg_cli import FFmpegCLI
         with patch('shutil.which', side_effect=['/current/ffmpeg', '/current/ffprobe']):
