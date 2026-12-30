@@ -6,6 +6,7 @@ import numpy as np
 import torch
 
 from backend.config import config
+from backend.job_control import check_cancelled, measure
 from backend.inpaint.model_cache import load_weights
 from backend.tools.hardware_accelerator import memory_limited_batch
 
@@ -91,6 +92,7 @@ class STTNInference:
         self.neighbor_stride = config.sttnNeighborStride.value
         self.ref_length = config.sttnReferenceLength.value
 
+    @measure("inference")
     @torch.inference_mode()
     def inpaint(self, frames, masks=None, extra_reference_indices=()):
         """Return RGB predictions. Clean frames still contribute temporal context."""
@@ -104,7 +106,7 @@ class STTNInference:
         if masks is not None:
             if len(masks) != length:
                 raise ValueError('Expected one mask per video frame')
-            # Rectangle batches share one mask. Broadcast it on the device.
+            # Stable rectangle batches share a single mask on the device.
             shared = all(m is masks[0] for m in masks)
             holes = masks[0][None] > 127 if shared else np.stack(masks) > 127
             active = np.broadcast_to(holes.any(axis=(1, 2)), (length,))
@@ -136,6 +138,7 @@ class STTNInference:
         del inputs
         output = [None if active[i] else frames[i][:, :, ::-1] for i in range(length)]
         for neighbors, targets in windows:
+            check_cancelled()
             indices = list(neighbors) + sorted(refs.difference(neighbors))
             if selected:
                 indices = [positions[i] for i in indices]

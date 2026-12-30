@@ -31,7 +31,7 @@ flowchart TD
     A -->|否| C[自动定位字幕带]
     C -->|找到| D[使用检测区域]
     C -->|为空或失败| E[使用全帧]
-    B --> F{检测到文字？}
+    B --> F{有通过筛选的字幕框？}
     D --> F
     E --> F
     F -->|有| G[外扩检测框后修复]
@@ -47,6 +47,7 @@ flowchart TD
 
 - **手动选区**按 `[ymin, ymax, xmin, xmax]` 传原图像素。默认 `sub_area_margin=0`，与画面无交集时返回 400。矩形外扩默认水平 12、垂直 16 像素，可能超出 OCR 选区。
 - **自动定位**仅在未指定选区且 `auto_detect_area=true` 时运行。关闭定位且没有选区时使用全帧。`auto_detected_area` 表示是否采用了自动找到的区域。
+- **检测驱动 STTN** 先做长宽筛选。过滤后没有可用框时按空检测处理。给字幕段扩展时间范围时保留各段的框，合并短区间供模型共享邻帧。字幕换位时，批内联合掩膜只决定裁剪带，各帧按所属段的掩膜推理和合成。连续相同的框复用缩放后的掩膜与混合权重。
 - **整区重绘**会影响背景。`empty_detection_full_inpaint=true` 只在空检测触发重绘时设置 `fallback_triggered=true`。`sttn_skip_detection=true` 直接跳过擦除 OCR，仍可能先自动定位，此时 `fallback_triggered=false`。没有选区时整帧都有可能被重绘。
 - **Glyph** 用当前帧笔画生成掩膜，先做受限补检与标题保护，再按镜头分窗。参阅[处理顺序](glyph_pipeline.md#当前执行顺序)和[窗口示意](glyph_pipeline.md#推理传播与编码)。
 
@@ -75,6 +76,8 @@ STTN 逐帧编解码和 ProPainter 解码在 CPU、CUDA 和 MPS 的可用路径�
 
 每个 HTTP 服务进程独占一个 `VSR_API_WORK_DIR`。所有权锁避免两个进程恢复同一任务。客户端用 `job_store_id` 确认服务地址仍对应原工作目录。
 
+接收 multipart 前，服务按磁盘余量、并发上传和待处理异步任务的预计输出[检查空间](api.md#保留与清理)。异步上传时边写文件边计算摘要，参数和视频摘要共同构成幂等指纹。队列恢复时按已保存的原片大小重建输出预算。临时映射和实际编码产物大小仍取决于素材。
+
 ```text
 VSR_API_WORK_DIR/
 ├── .async-owner.lock           服务进程持有
@@ -87,7 +90,11 @@ VSR_API_WORK_DIR/
     └── …                       输出视频、Glyph 审计等
 ```
 
-同步任务也用 `jobs/<job_id>/` 存放文件，进度仅在内存中。异步状态使用临时文件和原子替换写入。成功时保存视频相对路径、兜底标记及可选的 Glyph 审计摘要。处理失败时只记录错误码、异常类型和可用的 HTTP 状态码。**重启只自动恢复排队中的任务**，中断与状态损坏的判断见[恢复表](api.md#队列与恢复)。任务目录默认保留 6 小时，清理后幂等记录一起失效。
+同步任务也用 `jobs/<job_id>/` 存放文件，进度仅在内存中。启用[鉴权或输入目录限制](api.md#鉴权与视频来源)时，同步产物须有对应的 `.published-<文件名>` 标记才能下载。异步下载只允许成功状态记录中的产物。下载前打开文件并登记引用计数，按打开文件的身份和版本生成 ETag，支持[单段续传](api.md#断点续传)。
+
+异步状态通过临时文件和原子替换写入。成功时保存视频相对路径、兜底标记及可选的 Glyph 审计摘要。处理错误仅记录错误码、异常类型和可用的 HTTP 状态码。**重启只自动恢复排队中的任务**，中断与状态损坏的判断见[恢复表](api.md#队列与恢复)。任务目录默认保留 6 小时，清理后幂等记录一起失效。
+
+排队中取消会立即写入终态并释放名额。运行中取消通过当前处理线程的事件传递，在检测、推理、写帧或封装边界停止，沿用原有资源清理。发布结果前在同一把状态锁下再次检查事件。任务作用域同时收集[各阶段耗时](api.md#处理耗时)，退出时清除上下文。
 
 ## 输出与验收
 
@@ -126,6 +133,8 @@ python scripts/benchmark_removal.py --mode sttn --device auto
 |---|---|
 | 请求、参数与结果 | [api.py](../api.py) 中的 `RemoverAPIHandler`、`_process_removal`、`_removal_result` |
 | 队列、幂等与恢复 | [async_jobs.py](../async_jobs.py) 中的 `AsyncJobs` |
+| 取消与计时 | [job_control.py](../backend/job_control.py) 中的 `job_scope`、`check_cancelled` 和 `measure` |
+| 流式上传、轮询和续传 | [Python 客户端](../scripts/remove_subtitles.py) |
 | CLI 与传统修复 | [backend/main.py](../backend/main.py) 与[配置单例](../backend/config.py) |
 | OCR、矩形掩膜与裁剪 | [subtitle_detect.py](../backend/tools/subtitle_detect.py)、[inpaint_tools.py](../backend/tools/inpaint_tools.py)、[sttn_det_inpaint.py](../backend/inpaint/sttn_det_inpaint.py) |
 | 字形、分窗与合成 | [glyph_pipeline.py](../backend/inpaint/glyph_pipeline.py) 与 [glyph_masks.py](../backend/tools/glyph_masks.py) |

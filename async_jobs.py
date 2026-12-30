@@ -14,9 +14,11 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from backend.job_control import JobCancelled, job_scope
 
 STATE_NAME = ".async-job.json"
 ACTIVE_STATUSES = {"receiving", "queued", "running", "unknown"}
@@ -90,17 +92,21 @@ def _sync_directory(directory):
         os.close(fd)
 
 
-def fingerprint(payload, source):
+def fingerprint(payload, source, *, video_digest=None):
     """Bind an idempotency key to all request fields and the uploaded bytes."""
     public = {key: value for key, value in payload.items()
               if key not in {"_uploaded_video_path", "filename"}}
     request = json.dumps(public, sort_keys=True, ensure_ascii=False,
                          separators=(",", ":"), allow_nan=False).encode("utf-8")
-    video = hashlib.sha256()
-    with Path(source).open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            video.update(block)
-    return hashlib.sha256(request + b"\0" + video.digest()).hexdigest()
+    # HTTP uploads already computed this digest while writing the file.
+    # Never take it from the client-provided payload.
+    if video_digest is None:
+        video = hashlib.sha256()
+        with Path(source).open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                video.update(block)
+        video_digest = video.digest()
+    return hashlib.sha256(request + b"\0" + video_digest).hexdigest()
 
 
 def valid_deadline(value):
@@ -139,8 +145,19 @@ def _valid_result(result, job_id, directory=None):
 
 
 def valid_state(state, job_id):
-    return not (not isinstance(state, dict) or state.get("job_id") != job_id
-                or not isinstance(state.get("status"), str)
+    if not isinstance(state, dict) or state.get("job_id") != job_id:
+        return False
+    for key in ("queued_at", "updated_at"):
+        if key in state and (state[key] is None or not valid_deadline(state[key])):
+            return False
+    if "error" in state and not isinstance(state["error"], dict):
+        return False
+    if "timings_seconds" in state:
+        timings = state["timings_seconds"]
+        if (not isinstance(timings, dict) or not timings.keys() <= {"queue", "ocr", "inference", "encoding"}
+                or any(t is None or not valid_deadline(t) or t < 0 for t in timings.values())):
+            return False
+    return not (not isinstance(state.get("status"), str)
                 or state.get("status") not in ACTIVE_STATUSES | {"succeeded", "failed"}
                 or (state.get("status") == "succeeded" and not _valid_result(state.get("result"), job_id))
                 or (state.get("status") in {"queued", "running"} and
@@ -156,7 +173,7 @@ class AsyncJobs:
     A process restart never assumes a previously running job has stopped safely.
     """
 
-    def __init__(self, root, processor, progress, process_lock, *, max_pending=None):
+    def __init__(self, root, processor, progress, process_lock, *, max_pending=None, ttl_seconds=6 * 3600):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         # A second server sharing this directory must not mistake a live
@@ -186,6 +203,10 @@ class AsyncJobs:
         if self.max_pending < 1:
             raise ValueError("VSR_ASYNC_MAX_PENDING must be positive")
         self.inflight = set()
+        self.ttl_seconds = ttl_seconds
+        self.upload_bytes = 0
+        self.output_bytes = {}
+        self.cancellations = {}
 
     def _load_store_id(self):
         """Persist an identity for this work directory across process restarts."""
@@ -217,8 +238,10 @@ class AsyncJobs:
         return self.jobs / job_id
 
     def _read(self, job_id):
+        directory = self._dir(job_id)
         try:
-            state = json.loads((self._dir(job_id) / STATE_NAME).read_text("utf-8"))
+            path = directory / STATE_NAME
+            state = None if directory.is_symlink() or path.is_symlink() else json.loads(path.read_text("utf-8"))
         except FileNotFoundError:
             return None
         except (OSError, ValueError, UnicodeError):
@@ -245,6 +268,35 @@ class AsyncJobs:
         os.replace(tmp, path)
         _sync_directory(directory)
 
+    @contextmanager
+    def upload_space(self, size, job_id=None):
+        """Budget simultaneous uploads and one input-sized result per pending async job."""
+        with self.lock:
+            usage = shutil.disk_usage(self.root)
+            floor = min(usage.total // 10, 2 * 1024 ** 3)
+            output = size if job_id and not self._dir(job_id).exists() else 0
+            available = usage.free - floor - size - output - self.upload_bytes
+            if available < sum(self.output_bytes.values()):
+                self._expire_waiting()
+            if available < sum(self.output_bytes.values()):
+                print(f"WARNING: vsr_disk_low free_bytes={usage.free} total_bytes={usage.total}", flush=True)
+                raise RequestError(507, "Insufficient work directory space for upload")
+            fresh = self.reserve(job_id) if job_id else False
+            self.upload_bytes += size
+            if fresh:
+                self.output_bytes[job_id] = size
+        try:
+            yield fresh
+        finally:
+            with self.lock:
+                self.upload_bytes -= size
+
+    def _expire_waiting(self):
+        for pending_id in tuple(self.inflight):
+            pending = self._read(pending_id)
+            if pending and pending.get("status") == "queued":
+                self._expire_queued(pending_id, pending)
+
     def reserve(self, job_id):
         """Make receiving visible before reading request bytes; never clobber a job."""
         with self.lock:
@@ -254,10 +306,7 @@ class AsyncJobs:
                 # DIS may have stopped polling an expired queued job. Reclaim
                 # it before refusing admission, even while the GPU worker is
                 # blocked on a different, long-running task.
-                for pending_id in tuple(self.inflight):
-                    pending = self._read(pending_id)
-                    if pending and pending.get("status") == "queued":
-                        self._expire_queued(pending_id, pending)
+                self._expire_waiting()
                 if len(self.inflight) >= self.max_pending:
                     raise JobConflict("QUEUE_FULL")
             # The API holds manager.lock when creating synchronous jobs too.
@@ -288,11 +337,11 @@ class AsyncJobs:
             self.inflight.add(job_id)
             return True
 
-    def accept(self, job_id, fresh, payload, source):
+    def accept(self, job_id, fresh, payload, source, *, video_digest=None):
         deadline = payload.get("queue_deadline_at")
         if not valid_deadline(deadline):
             raise JobConflict("QUEUE_DEADLINE_INVALID")
-        digest = fingerprint(payload, source)
+        digest = fingerprint(payload, source, video_digest=video_digest)
         with self.lock:
             state = self._read(job_id)
             if state is None:
@@ -312,7 +361,7 @@ class AsyncJobs:
             stored = dict(payload)
             stored["filename"] = destination.name
             stored["_uploaded_video_path"] = str(destination)
-            state.update(status="queued", fingerprint=digest, payload=stored)
+            state.update(status="queued", fingerprint=digest, payload=stored, queued_at=time.time())
             self._write(job_id, state)
             if not self._expire_queued(job_id, state):
                 self._schedule(job_id)
@@ -326,20 +375,46 @@ class AsyncJobs:
                 # This handler has stopped receiving, so there is no producer
                 # left that can later advance this receiving state.
                 state.update(status="failed", error={"code": "RECEIVE_INTERRUPTED"})
-                self._write(job_id, state)
-                self.inflight.discard(job_id)
+                try:
+                    self._write(job_id, state)
+                except OSError as exc:
+                    # Disk exhaustion may also prevent persisting the rejection.
+                    _log_exception(job_id, exc)
+                finally:
+                    self._release_slot(job_id)
+
+    def _release_slot(self, job_id):
+        self.inflight.discard(job_id)
+        self.output_bytes.pop(job_id, None)
+
+    def cancel(self, job_id):
+        with self.lock:
+            state = self._read(job_id)
+            if state is None:
+                return None
+            status = state["status"]
+            if status == "queued":
+                self._finish_waiting(job_id, state, "JOB_CANCELLED")
+            elif status == "running" and job_id in self.cancellations:
+                self.cancellations[job_id].set()
+            elif status != "failed" or state.get("error", {}).get("code") != "JOB_CANCELLED":
+                raise JobConflict("JOB_NOT_CANCELLABLE", status)
+            return self.public(job_id)
 
     def _expire_queued(self, job_id, state):
         """Expire only queued work, while holding the same lock as start."""
         deadline = state.get("payload", {}).get("queue_deadline_at")
         if state.get("status") != "queued" or deadline is None or time.time() < deadline:
             return False
-        state.update(status="failed", error={"code": "QUEUE_EXPIRED"})
+        self._finish_waiting(job_id, state, "QUEUE_EXPIRED")
+        return True
+
+    def _finish_waiting(self, job_id, state, code):
+        state.update(status="failed", error={"code": code})
         self._write(job_id, state)
-        self.inflight.discard(job_id)
+        self._release_slot(job_id)
         if self.queue.remove_waiting(job_id):
             self.scheduled.discard(job_id)
-        return True
 
     def public(self, job_id):
         with self.lock:
@@ -363,6 +438,12 @@ class AsyncJobs:
                     "phase": (current or {}).get("phase", status),
                     "percent": (current or {}).get("percent", 0),
                     "stage": (current or {}).get("stage", status)}
+            if status == "running" and job_id in self.cancellations:
+                body["cancel_requested"] = self.cancellations[job_id].is_set()
+            if status in {"succeeded", "failed", "unknown"} and isinstance(state.get("updated_at"), (int, float)):
+                body["expires_at"] = state["updated_at"] + self.ttl_seconds
+            if "timings_seconds" in state:
+                body["timings_seconds"] = state["timings_seconds"]
             if status == "succeeded":
                 body["percent"] = 100.0
                 body["download_url"] = state["result"]["download_url"]
@@ -404,7 +485,8 @@ class AsyncJobs:
             finally:
                 with self.lock:
                     self.scheduled.discard(job_id)
-                    self.inflight.discard(job_id)
+                    self._release_slot(job_id)
+                    self.cancellations.pop(job_id, None)
                 self.queue.task_done()
 
     def _execute_claimed(self, job_id):
@@ -416,10 +498,20 @@ class AsyncJobs:
                     return
                 if self._expire_queued(job_id, state):
                     return
+                now = time.time()
+                queue_seconds = max(0.0, now - state.get("queued_at", state.get("updated_at", now)))
                 state["status"] = "running"
                 self._write(job_id, state)
+                cancel = self.cancellations[job_id] = threading.Event()
             try:
-                result = self.processor(state["payload"], job_id, self._dir(job_id))
+                with job_scope(cancel, queue_seconds) as timings:
+                    state["timings_seconds"] = timings
+                    result = self.processor(state["payload"], job_id, self._dir(job_id))
+            except JobCancelled:
+                with self.lock:
+                    state.update(status="failed", error={"code": "JOB_CANCELLED"})
+                    self._write(job_id, state)
+                return
             except ResultUncertain as exc:
                 _log_exception(job_id, exc)
                 with self.lock:
@@ -445,7 +537,10 @@ class AsyncJobs:
                 if not _valid_result(published, job_id, self._dir(job_id)):
                     raise ValueError("invalid async output path")
                 with self.lock:
-                    state.update(status="succeeded", result=published)
+                    if cancel.is_set():
+                        state.update(status="failed", error={"code": "JOB_CANCELLED"})
+                    else:
+                        state.update(status="succeeded", result=published)
                     self._write(job_id, state)
             except Exception as exc:
                 _log_exception(job_id, exc)
@@ -491,5 +586,8 @@ class AsyncJobs:
                     self._write(directory.name, state)
                 elif state.get("status") == "queued":
                     if not self._expire_queued(directory.name, state):
+                        source = directory / "source.mp4"
+                        if source.is_file():
+                            self.output_bytes[directory.name] = source.stat().st_size
                         self.inflight.add(directory.name)
                         self._schedule(directory.name)

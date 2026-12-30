@@ -22,6 +22,8 @@ Colored or translucent text, moving backgrounds and titles can lead to missed or
 
 ## Install
 
+If you already have access to a running service, skip to the [Python client](#python-client). You only need Python 3.11 or 3.12 and the client script on your machine.
+
 Use [uv](https://docs.astral.sh/uv/getting-started/installation/) with Python 3.11 or 3.12. Install a current [FFmpeg](https://ffmpeg.org/download.html) with `libx264` and put both `ffmpeg` and `ffprobe` on PATH. The pipeline prefers this pair. The repository includes fallback binaries for some platforms. On first use, LaMa and ProPainter need permission to assemble their weights in the corresponding model directory.
 
 ```bash
@@ -43,8 +45,6 @@ Choose **one** hardware extra in place of `cpu`. The following commands use `--n
 
 Paddle and PyTorch detect available devices independently by default. The pipeline adjusts thread counts, prefetch depth and inference batches to CPU limits and available system and GPU memory. To run both OCR and repair on the CPU, set `Main.HardwareAcceleration` to `false` in the working directory’s `config/config.json` and restart.
 
-The HTTP queue requires POSIX file locks. The service accepts server paths and remote URLs without authentication. Bind to localhost and configure authentication, network isolation and upload limits before exposing it externally.
-
 For a quick setup check, extract 12 frames and use `preview.mp4` in place of `test/test.mp4` below. Use a longer clip with caption changes, motion and cuts to assess quality.
 
 ```bash
@@ -62,11 +62,30 @@ Repeat `-c YMIN YMAX XMIN XMAX` to select multiple regions. For example, use `-c
 
 ## HTTP API
 
+The HTTP queue requires POSIX file locks. For local use, bind the service to the loopback address.
+
 ```bash
 uv run --no-sync vsr-api --host 127.0.0.1 --port 6006
 ```
 
-In a second terminal, run the example below. It uses [jq](https://jqlang.org/) to read the download URL. The region uses `[ymin, ymax, xmin, xmax]` in original pixels measured from the top left.
+**Before exposing the service**, enable HTTPS, restrict network access and upload size, and set the server’s `VSR_API_KEY` environment variable. By default, the service accepts server paths and remote URLs without authentication. With a key set, health checks stay public, all other requests require a Bearer token and the service accepts uploads only by default. To allow server files, set `VSR_API_INPUT_ROOT` to a dedicated input directory. Setting this directory also disables remote URLs. See [API environment variables](docs/api.md#环境变量).
+
+### Python client
+
+Run the [standard library client](scripts/remove_subtitles.py) in a second terminal. For a hosted service, set `BASE` to its trusted HTTPS address and supply the same `VSR_API_KEY` in the client environment. The script streams the upload and download and follows `Retry-After` when polling. The default pipeline finds the subtitle area and removes the text with STTN.
+
+```bash
+BASE=http://127.0.0.1:6006
+python3 scripts/remove_subtitles.py --base-url "$BASE" --input test/test.mp4 --output cleaned.mp4
+```
+
+- For Glyph, append `--payload '{"options":{"mask_strategy":"glyph"}}'`. See [removal options](docs/api.md#擦除-options) for more settings.
+- Save the `--job-id` and `--store-id` printed before upload. After a disconnect or polling timeout, replace `--input test/test.mp4` with those two flags and their values, omit `--payload` and keep the same service and output path. The client resumes polling and downloading without uploading again. Use `--timeout` to change the default polling limit of 3600 seconds.
+- Keep `cleaned.mp4.part` and `cleaned.mp4.part.json` after an interrupted download. The client checks the ETag and restarts the download if the file has changed. **A complete download replaces any existing output at that path.** Use a different path for each job.
+
+### Local synchronous request
+
+This example uses an unauthenticated local service and [jq](https://jqlang.org/) to read JSON. The region uses `[ymin, ymax, xmin, xmax]` in original pixels measured from the top left.
 
 ```bash
 BASE=http://127.0.0.1:6006
@@ -77,12 +96,10 @@ curl --fail-with-body -sS "$BASE/api/remove-subtitle" \
   -F 'video=@test/test.mp4;type=video/mp4' \
   -F 'payload={"sub_area":[382,469,0,852],"options":{"mode":"sttn","ocr_preset":"fast"}}' \
   -o result.json &&
-  curl -fsSL "$(jq -er '.download_url' result.json)" -o cleaned.mp4
+  curl -fsS "$(jq -er '.download_url' result.json)" -o sync-cleaned.mp4
 ```
 
-The example region fits the 852×480 sample. Adjust it for your footage or omit `sub_area` for automatic discovery. Synchronous requests wait for the processing lock and final output. **For long videos, use [asynchronous submission and download](docs/api.md#异步擦除).** Save the job ID and store ID to resume polling after a disconnect.
-
-For integration, try the [Python polling and download example](docs/api.md#python-异步调用) or import the [OpenAPI 3.1 definition](docs/openapi.yaml) into your API client.
+The example region fits the 852×480 sample. Adjust it for your footage or omit `sub_area` for automatic discovery. Synchronous requests wait for the processing lock and final output. For long videos, use [asynchronous submission and download](docs/api.md#异步擦除). For integration, see the [API reference](docs/api.md) or import the [OpenAPI 3.1 definition](docs/openapi.yaml) into your API client.
 
 ## Output and deployment
 

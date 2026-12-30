@@ -1,4 +1,7 @@
 import argparse
+import errno
+import hashlib
+import hmac
 import json
 import math
 import mimetypes
@@ -23,6 +26,7 @@ from async_jobs import (
     DOWNLOAD_FILENAME, JOB_ID, STATE_NAME, AsyncJobs, JobConflict, RequestError,
     ResultUncertain, exception_frames, valid_state,
 )
+from backend.job_control import JobCancelled, check_cancelled, job_scope, measure
 
 
 # Mitigate Paddle CUDNN non-deterministic failures on repeated runs
@@ -36,6 +40,8 @@ WORK_DIR = Path(
     )
 ).resolve()
 MAX_BODY_BYTES = 1024 * 1024
+API_KEY = os.environ.get("VSR_API_KEY", "").strip()
+INPUT_ROOT = os.environ.get("VSR_API_INPUT_ROOT", "").strip()
 MAX_UPLOAD_BYTES = int(os.environ.get("VSR_API_MAX_UPLOAD_MB", "2048")) * 1024 * 1024
 MAX_DOWNLOAD_BYTES = int(os.environ.get("VSR_API_MAX_DOWNLOAD_MB", "2048")) * 1024 * 1024
 DOWNLOAD_TIMEOUT_SECONDS = int(os.environ.get("VSR_API_DOWNLOAD_TIMEOUT", "300"))
@@ -57,6 +63,8 @@ API_SCHEMA_VERSION = "vsr-removal-v1"
 _POLL_INTERVAL_SECONDS = 2
 _HTTP_ERROR_CODES = {
     400: "INVALID_REQUEST",
+    401: "UNAUTHORIZED",
+    403: "SOURCE_FORBIDDEN",
     404: "NOT_FOUND",
     408: "UPLOAD_TIMEOUT",
     411: "LENGTH_REQUIRED",
@@ -65,6 +73,7 @@ _HTTP_ERROR_CODES = {
     499: "CLIENT_DISCONNECTED",
     500: "INTERNAL_ERROR",
     502: "VIDEO_FETCH_FAILED",
+    507: "INSUFFICIENT_STORAGE",
 }
 _SERVER_STARTED_AT = time.time()
 # 历史别名路由 →  canonical 路由。命中别名时响应带 Deprecation/Link 头
@@ -689,11 +698,16 @@ def _input_path(job_dir, filename):
     return job_dir / filename
 
 
-def _read_multipart(handler, job_dir):
+def _upload_size(handler):
     body_size = _content_length(handler)
     if body_size > MAX_UPLOAD_BYTES:
         limit_mb = MAX_UPLOAD_BYTES // 1024 // 1024
         raise RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"Upload exceeds {limit_mb} MB")
+    return body_size
+
+
+def _read_multipart(handler, job_dir, *, video_hasher=None):
+    body_size = _upload_size(handler)
 
     content_type = handler.headers.get("Content-Type") or ""
     if "multipart/form-data" not in content_type.lower():
@@ -724,6 +738,7 @@ def _read_multipart(handler, job_dir):
         "value_chunks": [],
     }
     uploaded_path = None
+    text_bytes = 0
     multipart_complete = False
 
     def on_part_begin():
@@ -757,14 +772,23 @@ def _read_multipart(handler, job_dir):
             return
         if field_name not in {"video", "file", "video_file"}:
             raise RequestError(HTTPStatus.BAD_REQUEST, f"Unsupported file field: {field_name}")
+        if uploaded_path is not None:
+            raise RequestError(HTTPStatus.BAD_REQUEST, "Only one video file is allowed")
         target_path = _input_path(job_dir, _safe_filename(filename.decode("utf-8", "replace")))
         part["file"] = target_path.open("xb")
         part["file_path"] = target_path
 
     def on_part_data(data, start, end):
+        nonlocal text_bytes
         if part["file"] is not None:
-            part["file"].write(data[start:end])
+            chunk = memoryview(data)[start:end]
+            part["file"].write(chunk)
+            if video_hasher is not None:
+                video_hasher.update(chunk)
         else:
+            text_bytes += end - start
+            if text_bytes > MAX_BODY_BYTES:
+                raise RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Multipart text fields are too large")
             part["value_chunks"].append(data[start:end])
 
     def on_part_end():
@@ -826,10 +850,10 @@ def _read_multipart(handler, job_dir):
             raise RequestError(HTTPStatus.BAD_REQUEST, "Incomplete multipart body")
     except TimeoutError as exc:
         raise RequestError(HTTPStatus.REQUEST_TIMEOUT, "Async upload timed out") from exc
-    except RequestError:
+    except (RequestError, OSError):
         raise
     except Exception as exc:
-        raise RequestError(HTTPStatus.BAD_REQUEST, f"Invalid multipart body: {exc}") from exc
+        raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid multipart body") from exc
     finally:
         if part["file"] is not None and not part["file"].closed:
             part["file"].close()
@@ -840,12 +864,22 @@ def _read_multipart(handler, job_dir):
     return payload
 
 
-def _read_payload(handler, job_dir=None):
+def _read_payload(handler, job_dir=None, *, video_hasher=None):
     content_type = (handler.headers.get("Content-Type") or "").lower()
     if content_type.startswith("multipart/form-data"):
         if job_dir is None:
             raise RequestError(HTTPStatus.INTERNAL_SERVER_ERROR, "job_dir is required for multipart uploads")
-        payload = _read_multipart(handler, job_dir)
+        # Async admission already reserved space before publishing the ID.
+        try:
+            with _async_manager().upload_space(_upload_size(handler)) if video_hasher is None else nullcontext():
+                payload = _read_multipart(handler, job_dir, video_hasher=video_hasher)
+        except ConnectionError:
+            raise
+        except OSError as exc:
+            if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                print("WARNING: vsr_disk_low during upload", flush=True)
+                raise RequestError(507, "Insufficient storage for upload") from exc
+            raise RequestError(500, "Failed to store upload") from exc
     else:
         payload = _read_json(handler)
         payload.pop("_uploaded_video_path", None)
@@ -949,6 +983,8 @@ def _download_http_url(video_url, target_path):
 def _stage_video(video_url, job_dir, filename_hint):
     parsed = urlparse(video_url)
     if parsed.scheme in ("http", "https"):
+        if API_KEY or INPUT_ROOT:
+            raise RequestError(HTTPStatus.FORBIDDEN, "Remote URLs disabled. Upload the video instead")
         source_name = _safe_filename(Path(parsed.path).name, filename_hint)
         target_path = _input_path(job_dir, source_name)
         _download_http_url(video_url, target_path)
@@ -961,6 +997,11 @@ def _stage_video(video_url, job_dir, filename_hint):
     else:
         raise RequestError(HTTPStatus.BAD_REQUEST, "video_url must use http, https, file, or a local path")
 
+    if INPUT_ROOT:
+        if not source_path.is_relative_to(Path(INPUT_ROOT).expanduser().resolve()):
+            raise RequestError(HTTPStatus.FORBIDDEN, "Video outside allowed input directory")
+    elif API_KEY:
+        raise RequestError(HTTPStatus.FORBIDDEN, "Local paths disabled. Upload the video instead")
     if not source_path.is_file():
         raise RequestError(HTTPStatus.BAD_REQUEST, f"Local video does not exist: {source_path}")
 
@@ -1242,8 +1283,11 @@ def _run_blur_cover(video_path, area, options):
 
     try:
         sub_list = remover.sub_detector.find_subtitle_frame_no(sub_remover=remover)
+    except JobCancelled:
+        remover.video_cap.release()
+        raise
     except Exception as detect_err:
-        return _passthrough_or_raise(f"blur_cover 字幕检测失败: {detect_err}")
+        return _passthrough_or_raise(f"blur_cover 字幕检测失败: {type(detect_err).__name__}")
     if not sub_list:
         return _passthrough_or_raise("blur_cover OCR 未在字幕区域内检测到字幕，视频未做任何模糊处理")
 
@@ -1393,6 +1437,7 @@ def _postprocess_output(cap, source, output, fps, size, audio_source=None):
 
         def write(frame, changed=False):
             nonlocal writer, count
+            check_cancelled()
             if changed and writer is None:
                 writer = FFmpegVideoWriter(str(silent), fps, size, crf=12, preset="veryfast")
                 if count:
@@ -1714,6 +1759,8 @@ def _run_post_verify_blur(video_path, area, options, progress_callback=None, sta
             try:
                 coords = detector.detect_subtitle(crop)
                 break
+            except JobCancelled:
+                raise
             except Exception as exc:
                 if attempt:
                     raise RequestError(HTTPStatus.INTERNAL_SERVER_ERROR, "verify_blur: OCR failed after retry") from exc
@@ -2397,9 +2444,18 @@ def _run_rectangle_remover(video_path, area, options, refine_area, progress_call
             try:
                 _report(phase_label, 0.0, "detector_peek")
                 peek_list = remover.sub_detector.find_subtitle_frame_no(sub_remover=remover)
+            except JobCancelled:
+                remover.video_cap.release()
+                raise
             except Exception as peek_exc:
                 print(f"WARN: detector peek failed ({type(peek_exc).__name__}), proceeding without fallback")
                 peek_list = None
+            if peek_list:
+                from backend.tools.subtitle_detect import SubtitleDetect
+                if use_multiline_auto_strategy:
+                    peek_list = SubtitleDetect.editable_boxes(peek_list)
+                elif not any(SubtitleDetect.passes_shape_filter(box) for boxes in peek_list.values() for box in boxes):
+                    peek_list = {}
             if peek_list is not None and len(peek_list) == 0:
                 if not options.get("empty_detection_full_inpaint", False):
                     remover.video_cap.release()
@@ -2628,6 +2684,7 @@ def _run_glyph_remover(video_path, area, options, progress_callback=None):
             **{**detector_options, "det_limit_side_len": 960})
 
     def progress(phase, percent, stage):
+        check_cancelled()
         if progress_callback:
             progress_callback(phase, percent, stage)
 
@@ -3252,6 +3309,15 @@ def _removal_parameters(payload):
     return area, options, refine_area, detect_options
 
 
+@contextmanager
+def _processing_lock():
+    with ExitStack() as stack:
+        with measure("queue"):
+            stack.enter_context(PROCESS_LOCK)
+        check_cancelled()
+        yield
+
+
 def _process_removal(payload, job_id, job_dir, started_at, request_id, make_download_url):
     """Execute the common synchronous/async removal path and return its result."""
     uploaded_video_path = payload.get("_uploaded_video_path")
@@ -3312,7 +3378,7 @@ def _process_removal(payload, job_id, job_dir, started_at, request_id, make_down
             detect_options["multi_group_union"] = True
             if not detect_options.get("_sample_count_explicit"):
                 detect_options["sample_count"] = 48
-            with PROCESS_LOCK:
+            with _processing_lock():
                 area_detect = _run_subtitle_area_detection(source_path, None, detect_options, for_removal=True)
             if area_detect.get("sub_area"):
                 area = tuple(int(v) for v in area_detect["sub_area"])
@@ -3332,6 +3398,8 @@ def _process_removal(payload, job_id, job_dir, started_at, request_id, make_down
                 )
             else:
                 print(f"INFO: job={job_id} auto area detection found nothing; proceeding with full frame")
+        except JobCancelled:
+            raise
         except Exception as detect_exc:
             print(
                 f"WARN: job={job_id} auto area detection failed "
@@ -3380,7 +3448,7 @@ def _process_removal(payload, job_id, job_dir, started_at, request_id, make_down
                 f"PROGRESS job={job_id} {label} {pct_int}%{f' stage={stage}' if stage else ''}"
             )
 
-    with PROCESS_LOCK:
+    with _processing_lock():
         output_path, fallback_triggered = _run_subtitle_remover(
             source_path, area, options, refine_area,
             progress_callback=_job_progress,
@@ -3447,14 +3515,44 @@ def _async_manager():
                     payload, job_id, job_dir, time.time(), job_id,
                     lambda current_job, filename: "/download/" + quote(current_job) + "/" + quote(filename),
                 )
-            manager = AsyncJobs(root, process, _get_job_progress, PROCESS_LOCK)
+            manager = AsyncJobs(root, process, _get_job_progress, PROCESS_LOCK, ttl_seconds=JOB_DIR_TTL_SECONDS)
             _ASYNC_MANAGERS[root] = manager
             manager.recover()
         return manager
 
 
+def _download_range(value, size):
+    """Return a half-open interval for one byte range, or None for a 416."""
+    match = re.fullmatch(r"bytes=([0-9]*)-([0-9]*)", value.strip(), re.IGNORECASE)
+    if not match:
+        return None
+    first, last = match.groups()
+    try:
+        if first:
+            start = int(first)
+            stop = min(size, int(last) + 1) if last else size
+        else:
+            start = max(0, size - int(last))
+            stop = size
+    except ValueError:
+        return None
+    return (start, stop) if start < stop else None
+
+
 class RemoverAPIHandler(BaseHTTPRequestHandler):
     server_version = "VideoSubtitleRemoverAPI/1.1"
+
+    def _authorized(self):
+        if not API_KEY:
+            return True
+        authorization = self.headers.get("Authorization", "")
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() == "bearer" and hmac.compare_digest(token.encode(), API_KEY.encode()):
+            return True
+        self.close_connection = True
+        self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Valid bearer token required"},
+                        extra_headers={"WWW-Authenticate": "Bearer"})
+        return False
 
     def _matches_job_store(self, manager):
         """Do not let a recycled address masquerade as the original store."""
@@ -3480,12 +3578,14 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
             return
         fresh = False
         try:
-            fresh = manager.reserve(job_id)
-            with tempfile.TemporaryDirectory(prefix="receive-", dir=manager.incoming) as incoming:
+            size = _upload_size(self) if self.headers.get("Content-Length") is not None else 0
+            with manager.upload_space(size, job_id) as fresh, \
+                    tempfile.TemporaryDirectory(prefix="receive-", dir=manager.incoming) as incoming:
                 old_timeout = self.connection.gettimeout()
                 self._async_receive_deadline = time.monotonic() + ASYNC_RECEIVE_TIMEOUT_SECONDS
                 try:
-                    payload = _read_payload(self, Path(incoming))
+                    video_hasher = hashlib.sha256()
+                    payload = _read_payload(self, Path(incoming), video_hasher=video_hasher)
                 finally:
                     del self._async_receive_deadline
                     self.connection.settimeout(old_timeout)
@@ -3493,7 +3593,8 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
                 if not source or not Path(source).is_file() or not Path(source).resolve().is_relative_to(Path(incoming).resolve()):
                     raise RequestError(HTTPStatus.BAD_REQUEST, "uploaded video is required")
                 _removal_parameters(payload)
-                state, created = manager.accept(job_id, fresh, payload, source)
+                state, created = manager.accept(job_id, fresh, payload, source,
+                                                video_digest=video_hasher.digest())
         except JobConflict as exc:
             self.close_connection = True
             if fresh:
@@ -3510,8 +3611,12 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             if fresh:
                 manager.abandon_receiving(job_id)
-            print(f"ERROR: async job acceptance failed job={job_id} error_type={type(exc).__name__}", flush=True)
             self.close_connection = True
+            if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                print("WARNING: vsr_disk_low during submission", flush=True)
+                self._send_json(507, {"error": "Insufficient storage for submission"})
+                return
+            print(f"ERROR: async job acceptance failed job={job_id} error_type={type(exc).__name__}", flush=True)
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "job acceptance failed"})
             return
         # Once queued, even a client disconnect while receiving this response must
@@ -3546,6 +3651,8 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
                 },
             )
             return
+        if not self._authorized():
+            return
         if parsed.path == "/api/capabilities":
             removal = _normalize_options({})
             detection = _normalize_detect_options({})
@@ -3576,6 +3683,10 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
                     },
                     "features": {
                         "async_jobs": True,
+                        "job_cancellation": True,
+                        "range_downloads": True,
+                        "local_video_paths": bool(INPUT_ROOT) or not API_KEY,
+                        "remote_video_urls": not (API_KEY or INPUT_ROOT),
                         "mask_strategies": ["rectangle", "glyph"],
                         "mask_strategy_default": removal["mask_strategy"],
                         "glyph_profile": "glyph_v5",
@@ -3628,6 +3739,7 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
                         "submit": "POST /api/remove-subtitle",
                         "async_submit": "POST /api/jobs/remove-subtitle",
                         "async_status": "GET /api/jobs/{job_id}",
+                        "async_cancel": "POST /api/jobs/{job_id}/cancel",
                         "detect": "POST /api/detect-subtitle-area",
                         "download": "GET /download/{job_id}/{filename}",
                         "progress": "GET /api/progress/{job_id}",
@@ -3672,7 +3784,12 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self._request_id = self.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+        if not self._authorized():
+            return
         parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/jobs/") and parsed.path.endswith("/cancel"):
+            self._handle_cancel(parsed.path[len("/api/jobs/"):-len("/cancel")])
+            return
         if parsed.path == "/api/jobs/remove-subtitle":
             self._handle_async_submit()
             return
@@ -3684,6 +3801,30 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
             return
 
         self._run_sync_request(self._handle_sync_removal)
+
+    def _handle_cancel(self, job_id):
+        self.close_connection = True
+        if not JOB_ID.fullmatch(job_id) or not self.headers.get("X-Job-Store-Id"):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Valid job_id and X-Job-Store-Id required"})
+            return
+        manager = _async_manager()
+        if not self._matches_job_store(manager):
+            return
+        try:
+            state = manager.cancel(job_id)
+        except JobConflict as exc:
+            self._send_json(HTTPStatus.CONFLICT, {"error_code": exc.code, "status": exc.status,
+                                                 "error": "Only queued or running jobs can be cancelled"})
+            return
+        except OSError as exc:
+            print(f"ERROR: cancel job={job_id} error_type={type(exc).__name__}", flush=True)
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Could not persist cancellation"})
+            return
+        if state is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error_code": "JOB_NOT_FOUND", "error": "job_not_found"})
+            return
+        self._send_job(HTTPStatus.ACCEPTED if state["status"] == "running" else HTTPStatus.OK,
+                       state, manager.store_id)
 
     def _run_sync_request(self, operation):
         self._protected_sync_jobs = []
@@ -3700,15 +3841,27 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
 
     def _protect_sync_dir(self, job_id, job_dir):
         """Register and create atomically with respect to the janitor."""
-        with _DOWNLOAD_LOCK:
-            _SYNC_ACTIVE_COUNTS[job_id] = _SYNC_ACTIVE_COUNTS.get(job_id, 0) + 1
-            self._protected_sync_jobs.append(job_id)
+        with _async_manager().lock, _DOWNLOAD_LOCK:
+            state = job_dir / STATE_NAME
+            if job_dir.is_symlink() or state.is_symlink() or state.exists():
+                self.close_connection = True
+                self._send_json(HTTPStatus.CONFLICT, {"error_code": "JOB_ID_IN_USE", "error": "job ID unavailable"})
+                return False
             try:
                 job_dir.mkdir(parents=True, exist_ok=False)
             except FileExistsError:
                 _SYNC_EXCLUSIVE.discard(job_id)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+                    raise
+                print("WARNING: vsr_disk_low during submission", flush=True)
+                self._send_json(507, {"error": "Insufficient storage for submission"})
+                return False
             else:
                 _SYNC_EXCLUSIVE.add(job_id)
+            _SYNC_ACTIVE_COUNTS[job_id] = _SYNC_ACTIVE_COUNTS.get(job_id, 0) + 1
+            self._protected_sync_jobs.append(job_id)
+            return True
 
     def _discard_sync_dir(self, job_dir):
         if job_dir is None:
@@ -3757,14 +3910,8 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
         is_multipart = content_type.startswith("multipart/form-data")
         job_id = provided_job_id or (uuid.uuid4().hex if is_multipart else "")
         job_dir = WORK_DIR / "jobs" / job_id if job_id else None
-        if job_dir is not None:
-            manager = _async_manager()
-            with manager.lock:
-                if (job_dir / STATE_NAME).exists():
-                    self.close_connection = True
-                    self._send_json(HTTPStatus.CONFLICT, {"error_code": "JOB_ID_IN_USE", "error": "job ID belongs to an async job"})
-                    return
-                self._protect_sync_dir(job_id, job_dir)
+        if job_dir is not None and not self._protect_sync_dir(job_id, job_dir):
+            return
         try:
             payload = _read_payload(self, job_dir)
         except RequestError as exc:
@@ -3798,18 +3945,24 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
                 return
             job_id = provided_job_id or uuid.uuid4().hex
             job_dir = WORK_DIR / "jobs" / job_id
-            manager = _async_manager()
-            with manager.lock:
-                if (job_dir / STATE_NAME).exists():
-                    self._send_json(HTTPStatus.CONFLICT, {"error_code": "JOB_ID_IN_USE", "error": "job ID belongs to an async job"})
-                    return
-                self._protect_sync_dir(job_id, job_dir)
+            if not self._protect_sync_dir(job_id, job_dir):
+                return
 
         try:
-            result = _process_removal(
-                payload, job_id, job_dir, started_at, self._request_id,
-                lambda current_job, filename: _download_url(self, current_job, filename),
-            )
+            with job_scope() as timings:
+                result = _process_removal(
+                    payload, job_id, job_dir, started_at, self._request_id,
+                    lambda current_job, filename: _download_url(self, current_job, filename),
+                )
+            if "download_url" in result:
+                if API_KEY or INPUT_ROOT:
+                    # A replay under the same sync ID may have several published outputs.
+                    filename = result["filename"]
+                    (job_dir / (".published-" + filename)).touch()
+                    if "processing" in result:
+                        (job_dir / (".published-" + Path(filename).with_suffix(".json").name)).touch()
+                result["timings_seconds"] = timings
+                result["expires_at"] = job_dir.stat().st_mtime + JOB_DIR_TTL_SECONDS
             self._send_json(HTTPStatus.OK, result)
         except RequestError as exc:
             # Surface the failure in the progress registry so a polling
@@ -3833,12 +3986,8 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
         started_at = time.time()
         job_id = uuid.uuid4().hex
         job_dir = WORK_DIR / "jobs" / job_id
-        manager = _async_manager()
-        with manager.lock:
-            if (job_dir / STATE_NAME).exists():
-                self._send_json(HTTPStatus.CONFLICT, {"error_code": "JOB_ID_IN_USE", "error": "job ID belongs to an async job"})
-                return
-            self._protect_sync_dir(job_id, job_dir)
+        if not self._protect_sync_dir(job_id, job_dir):
+            return
 
         try:
             payload = _read_payload(self, job_dir)
@@ -3905,10 +4054,19 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error_code": "FILE_NOT_FOUND", "error": "file_not_found"})
             return
 
-        with _DOWNLOAD_LOCK:
-            file_path = (WORK_DIR / "jobs" / job_id / filename).resolve()
-            job_root = (WORK_DIR / "jobs" / job_id).resolve()
-            if job_root not in file_path.parents:
+        job_root = WORK_DIR / "jobs" / job_id
+        manager = _async_manager()
+        with manager.lock, _DOWNLOAD_LOCK:
+            file_path = job_root / filename
+            if job_root.is_symlink() or file_path.is_symlink():
+                published = False
+            elif (job_root / STATE_NAME).exists() or (job_root / STATE_NAME).is_symlink():
+                state = manager._read(job_id)
+                result = state.get("result", {}) if state and state["status"] == "succeeded" else {}
+                published = path in (result.get("download_url"), result.get("processing", {}).get("audit_url"))
+            else:
+                published = not (API_KEY or INPUT_ROOT) or (job_root / (".published-" + filename)).is_file()
+            if not published or file_path.resolve().parent != job_root.resolve():
                 input_file = None
             else:
                 try:
@@ -3925,24 +4083,64 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
             return
         try:
             with input_file:
+                # Published job artifacts are immutable. Use the opened file's
+                # identity and revision so a resume never needs a full read.
+                stat = os.fstat(input_file.fileno())
+                size = stat.st_size
+                revision = (stat.st_dev, stat.st_ino, size, stat.st_mtime_ns, stat.st_ctime_ns)
+                etag = '"' + hashlib.sha256(str(revision).encode("ascii")).hexdigest() + '"'
+                headers = getattr(self, "headers", {})
+                requested = headers.get("Range")
+                if requested is not None and hasattr(headers, "get_all"):
+                    requested = ",".join(headers.get_all("Range"))
+                status = HTTPStatus.OK
+                start, stop = 0, size
+                # Ignore unknown range units and stale or weak validators.
+                if (requested is not None and requested.partition("=")[0].strip().lower() == "bytes"
+                        and headers.get("If-Range", etag).strip() == etag):
+                    interval = _download_range(requested, size)
+                    if interval is None:
+                        self._send_json(
+                            HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE,
+                            {"error_code": "RANGE_NOT_SATISFIABLE", "error": "invalid or unsatisfiable byte range"},
+                            extra_headers={"Content-Range": f"bytes */{size}", "Accept-Ranges": "bytes", "ETag": etag},
+                        )
+                        return
+                    start, stop = interval
+                    status = HTTPStatus.PARTIAL_CONTENT
+                    input_file.seek(start)
                 content_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
-                self.send_response(HTTPStatus.OK)
+                self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("ETag", etag)
+                if status == HTTPStatus.PARTIAL_CONTENT:
+                    self.send_header("Content-Range", f"bytes {start}-{stop - 1}/{size}")
                 request_id = getattr(self, "_request_id", None)
                 if request_id:
                     self.send_header("X-Request-ID", request_id)
-                self.send_header("Content-Length", str(os.fstat(input_file.fileno()).st_size))
+                self.send_header("Content-Length", str(stop - start))
                 self.send_header("Content-Disposition", f'attachment; filename="{file_path.name}"')
                 self.end_headers()
-                shutil.copyfileobj(input_file, self.wfile)
+                remaining = stop - start
+                while remaining:
+                    chunk = input_file.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        self.close_connection = True
+                        return
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except ConnectionError:
+            # A client may disconnect mid-transfer and resume with If-Range.
+            self.close_connection = True
         finally:
             with _DOWNLOAD_LOCK:
                 _DOWNLOAD_COUNTS[job_id] -= 1
                 if not _DOWNLOAD_COUNTS[job_id]:
                     _DOWNLOAD_COUNTS.pop(job_id)
 
-    def _send_json(self, status, payload):
+    def _send_json(self, status, payload, *, extra_headers=None):
         payload = {"ok": status < 400, **payload, "request_id": self._request_id}
         if status >= 400:
             payload.setdefault("error_code", _HTTP_ERROR_CODES.get(status, f"HTTP_{status}"))
@@ -3951,6 +4149,8 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("X-Request-ID", self._request_id)
         self.send_header("Cache-Control", "no-store")
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
         if self.command == "POST" and "status_url" in payload:
             self.send_header("Location", payload["status_url"])
         if payload.get("done") is False or status == HTTPStatus.TOO_MANY_REQUESTS:

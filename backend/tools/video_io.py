@@ -8,6 +8,7 @@ from contextlib import ExitStack, contextmanager
 import cv2
 import numpy as np
 
+from backend.job_control import check_cancelled, measure
 from .ffmpeg_cli import FFmpegCLI
 
 
@@ -186,8 +187,10 @@ class FFmpegVideoWriter:
             stderr=subprocess.DEVNULL,
         )
 
+    @measure("encoding")
     def write(self, frame):
         """写入一帧（numpy BGR 数组）。"""
+        check_cancelled()
         if frame.dtype != np.uint8:
             frame = np.clip(frame, 0, 255).astype(np.uint8)
         try:
@@ -196,6 +199,7 @@ class FFmpegVideoWriter:
             if self.strict:
                 raise RuntimeError('FFmpeg stopped accepting video frames')
 
+    @measure("encoding")
     def release(self):
         """关闭管道并等待编码完成。"""
         try:

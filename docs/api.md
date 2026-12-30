@@ -2,7 +2,7 @@
 
 [快速上手](../README.md) · [系统架构](architecture.md) · **HTTP API** · [Glyph 算法](glyph_pipeline.md) · [GPU 部署](vast_ai_gpu_service_runbook_zh.md)
 
-服务默认监听 `http://127.0.0.1:6006`。可以将 [OpenAPI 3.1 文件](openapi.yaml) 导入 Apifox、Postman 或 Swagger Editor，修改服务地址后调试。文件覆盖 9 个规范端点和常用参数，完整说明见[擦除参数](#擦除-options)、[错误码](#输出与错误)和[环境变量](#环境变量)。
+服务默认监听 `http://127.0.0.1:6006`。可以将 [OpenAPI 3.1 文件](openapi.yaml) 导入 Apifox、Postman 或 Swagger Editor，修改服务地址后调试。文件覆盖 10 个规范端点和常用参数，完整说明见[擦除参数](#擦除-options)、[错误码](#输出与错误)和[环境变量](#环境变量)。
 
 | 目的 | 输入 | 成功时如何取结果 |
 |---|---|---|
@@ -10,7 +10,7 @@
 | [异步擦除](#异步擦除) | multipart 和 `X-Job-Id` | 按 `Location` 轮询至 `done=true`，仅 `succeeded` 可下载。见 [Python 示例](#python-异步调用) |
 | [区域检测](#区域检测) | multipart 或 JSON | HTTP 200 返回 `sub_area` 或 `null`，不生成修复视频 |
 
-**`ok=true` 只表示这次 HTTP 请求成功。** 查询失败任务也可以返回 HTTP 200 和 `ok=true`，异步任务必须检查 `status`。服务默认无认证，请限制访问来源与可读目录。
+**`ok=true` 只表示这次 HTTP 请求成功。** 查询失败任务也可以返回 HTTP 200 和 `ok=true`，异步任务必须检查 `status`。本页 curl 示例默认使用未启用认证的本机服务。对外部署请先阅读[鉴权与视频来源](#鉴权与视频来源)。
 
 ## 第一次调用
 
@@ -42,6 +42,24 @@ curl -fsS "$(jq -er '.download_url' result.json)" -o cleaned.mp4
 - `detection` 是独立区域检测的请求默认值。显式传入采样数等参数会影响自动调整，实际生效值见检测响应的 `detect_options`。
 - `poll_interval_seconds` 是建议轮询间隔，优先按每次响应的 `Retry-After` 等待。
 
+## 鉴权与视频来源
+
+服务端启动前可设置 `VSR_API_KEY`。启用后，只有 `GET /health` 和 `GET /api/health` 允许匿名请求。其他请求包括查询、取消、视频和审计下载，都需要 `Authorization: Bearer <密钥>`。凭据缺失或无效时返回 HTTP 401。该密钥由整个服务共享，持有者可以操作其他任务。对外部署请使用 HTTPS 并限制来源。
+
+| 服务端设置 | multipart 上传 | 服务端路径或 `file://` | HTTP(S) 视频 URL |
+|---|---|---|---|
+| 均未设置 | 允许 | 服务进程可读的文件 | 允许 |
+| 只设置 `VSR_API_KEY` | 允许 | 禁止 | 禁止 |
+| 设置 `VSR_API_INPUT_ROOT`，可同时设置密钥 | 允许 | 只允许指定目录内的文件，解析软链接后校验 | 禁止 |
+
+输入目录建议使用专用绝对路径，避免包含工作目录和密钥文件。单独设置目录不会开启鉴权。可以用能力接口的 `features.local_video_paths` 和 `features.remote_video_urls` 判断哪些来源可用。异步提交始终只接受上传。
+
+客户端从环境读取密钥。使用 curl 时，对可信服务的每次请求添加认证头，例如下方的能力查询。请勿把密钥写进 URL、请求体或日志。
+
+```bash
+curl -fsS -H "Authorization: Bearer $VSR_API_KEY" "$BASE/api/capabilities"
+```
+
 ## 通用约定
 
 - API JSON 响应包含 `ok` 和 `request_id`。HTTP 错误另有稳定的 `error_code` 和供人阅读的 `error` 字符串。下载返回文件原文，包括审计 JSON。
@@ -51,8 +69,8 @@ curl -fsS "$(jq -er '.download_url' result.json)" -o cleaned.mp4
 - `sub_area` 为 `[ymin, ymax, xmin, xmax]`，使用原始视频像素坐标，原点在左上角。要求 `0 ≤ ymin < ymax`、`0 ≤ xmin < xmax`。建议 `ymax ≤ height`、`xmax ≤ width`。擦除接口探测到帧尺寸后会扩边并裁到帧内。
 - `multipart/form-data` 使用文件字段 `video` 和可选文本字段 `payload`。在调试工具中将 `video` 设为 File，`payload` 设为 Text 并填入 JSON 对象文本，例如 `{"options":{"mode":"sttn"}}`。让客户端生成含 boundary 的 Content-Type。内部上传路径由服务端生成。
 - `options` 和 `detect_options` 传 JSON 对象，避免二次序列化。错误的对象类型、非法坐标和无法解析的数值返回 400。自动定位的参数错误在处理前拒绝，实际检测失败或无结果时仍回退全帧 OCR。
-- POST 需要正确的 `Content-Length`。JSON 请求体使用 UTF-8，最大 1 MiB。长度为负、正文不完整或编码错误返回 400。
-- 同步擦除和区域检测的 JSON 请求可通过 `video_url` 提供 HTTP(S) URL、`file://` URL 或服务端本地路径。远端服务无法读取调用方电脑上的本地路径。
+- 提交视频或参数时需要正确的 `Content-Length`。JSON 请求体使用 UTF-8，最大 1 MiB。multipart 只接受一个视频，所有文本字段合计最多 1 MiB。长度为负、正文不完整或编码错误返回 400。
+- 在[视频来源限制](#鉴权与视频来源)允许时，同步擦除和区域检测的 JSON 请求可通过 `video_url` 提供 HTTP(S) URL、`file://` URL 或服务端本地路径。远端服务无法读取调用方电脑上的本地路径。
 
 ### 端点
 
@@ -64,6 +82,7 @@ curl -fsS "$(jq -er '.download_url' result.json)" -o cleaned.mp4
 | `/api/remove-subtitle` | POST | 同步擦除 |
 | `/api/jobs/remove-subtitle` | POST | 异步上传、持久登记和排队 |
 | `/api/jobs/{job_id}` | GET | 异步任务状态与结果 |
+| `/api/jobs/{job_id}/cancel` | POST | [取消异步任务](#取消异步任务)，必须带原工作目录标识 |
 | `/api/detect-subtitle-area` | POST | 字幕区域检测 |
 | `/api/progress/{job_id}` | GET | 同步任务进度 |
 | `/download/{job_id}/{filename}` | GET | 下载产物 |
@@ -151,70 +170,63 @@ Content-Type: application/json; charset=utf-8
 ```bash
 curl --fail-with-body -sS -H "X-Job-Store-Id: $STORE" \
   "$BASE/api/jobs/$JOB" -o status.json &&
-jq '{status,done,phase,percent,stage,error,fallback_triggered,processing}' status.json &&
+jq '{status,done,phase,percent,stage,error,fallback_triggered,processing,timings_seconds,expires_at}' status.json &&
 URL=$(jq -er 'select(.status == "succeeded") | .download_url' status.json) &&
 curl -fsS -H "X-Job-Store-Id: $STORE" "$BASE$URL" -o "$JOB.mp4"
 ```
 
 ### Python 异步调用
 
-下面的示例只依赖 `requests`，可保存为 Python 文件在仓库根目录执行。它会打印恢复查询所需的标识，最多轮询一小时，并分块下载。示例的 `requests` 文件上传会将视频读入内存，长片请用上面的 `curl -F` 流式上传。
+从仓库根目录运行 [Python 标准库客户端](../scripts/remove_subtitles.py)，无需安装模型或第三方 Python 包。脚本先查询能力，再分块上传视频、按 `Retry-After` 轮询和下载。需要认证时请在客户端环境中设置 `VSR_API_KEY`。
 
-```python
-import json
-import time
-import uuid
-from pathlib import Path
-
-import requests
-
-base = "http://127.0.0.1:6006"
-job = uuid.uuid4().hex
-caps = requests.get(base + "/api/capabilities", timeout=10)
-caps.raise_for_status()
-service = caps.json()
-if not service["features"]["async_jobs"]:
-    raise RuntimeError("服务未启用异步任务")
-headers = {"X-Job-Store-Id": service["job_store_id"]}
-print(base, job, service["job_store_id"], flush=True)
-payload = {"options": {"mode": "sttn", "mask_strategy": "glyph"}}
-with open("test/test.mp4", "rb") as video:
-    response = requests.post(
-        base + "/api/jobs/remove-subtitle", headers={**headers, "X-Job-Id": job},
-        files={"video": video}, data={"payload": json.dumps(payload)}, timeout=(10, 3600),
-    )
-
-deadline = time.monotonic() + 3600
-while True:
-    if not response.ok:
-        print(response.status_code, response.headers.get("X-Request-ID"))
-        response.raise_for_status()
-    state = response.json()
-    print(state["status"], state["percent"])
-    if state["done"]:
-        break
-    delay = int(response.headers.get("Retry-After", "2"))
-    if time.monotonic() + delay >= deadline:
-        raise TimeoutError("停止轮询，服务端任务可能仍在执行。请用原 ID 查询")
-    time.sleep(delay)
-    response = requests.get(base + state["status_url"], headers=headers, timeout=15)
-
-if state["status"] != "succeeded":
-    raise RuntimeError((job, state["status"], state.get("error")))
-print(state.get("processing", {}))
-target = Path(job + ".mp4")
-with requests.get(base + state["download_url"], headers=headers, stream=True, timeout=60) as result:
-    result.raise_for_status()
-    with target.with_suffix(".part").open("xb") as out:
-        for chunk in result.iter_content(1024 * 1024):
-            out.write(chunk)
-    target.with_suffix(".part").rename(target)
-print(target)
+```bash
+BASE=http://127.0.0.1:6006
+python3 scripts/remove_subtitles.py --base-url "$BASE" \
+  --input test/test.mp4 --output cleaned.mp4
 ```
+
+默认使用服务端参数。要改用 Glyph，在上传命令后追加 `--payload '{"options":{"mask_strategy":"glyph"}}'`。可以用 `--timeout 7200` 将轮询上限从 1 小时改为 2 小时。轮询超时不会取消服务端任务。
+
+脚本上传前打印 `--job-id` 和 `--store-id`。断线后将下面的 `JOB`、`STORE` 换成原来的值，沿用同一服务地址和输出路径。恢复命令只查询和下载，不再次上传。
+
+```bash
+python3 scripts/remove_subtitles.py --base-url "$BASE" \
+  --job-id "$JOB" --store-id "$STORE" --output cleaned.mp4
+```
+
+保留下载中断时的 `cleaned.mp4.part` 和 `cleaned.mp4.part.json`。**完整下载后会替换同名输出**，不同任务请使用不同输出路径。上传中断无法续传，请先查原 ID，按[恢复规则](#队列与恢复)处理。脚本遇到 429、507 或任务失败会退出并显示错误码。
+
+### 取消异步任务
+
+当 `features.job_cancellation=true` 时，向下列端点发送空请求体，必须提供原 `X-Job-Store-Id`。同步请求不支持取消。
+
+```bash
+curl --fail-with-body -sS -X POST -H "X-Job-Store-Id: $STORE" \
+  "$BASE/api/jobs/$JOB/cancel"
+```
+
+| 当前状态 | HTTP | 返回结果 |
+|---|---|---|
+| 排队中或已取消 | 200 | `done=true`、`status=failed`、`error.code=JOB_CANCELLED` |
+| 运行中 | 202 | `cancel_requested=true`。按 `Retry-After` 继续查询，直至 `done=true` |
+| 接收中、已成功、其他失败或结果未知 | 409 | `JOB_NOT_CANCELLABLE`，查询原任务 |
+| 任务不存在或已清理 | 404 | `JOB_NOT_FOUND` |
+
+运行中的模型调用可能需要一段时间才能结束。服务在安全位置停止并释放资源，最终结果以查询为准。取消不会发布半成品，也不会删除幂等记录。相同输入重提原 ID 仍返回原任务，需要重新处理时请使用新 ID。
+
+### 断点续传
+
+当 `features.range_downloads=true` 时，同步和异步产物均支持单段字节范围。首次下载保存带引号的 `ETag` 和文件总长度。若本地已有前 1024 字节，续传时发送 `Range: bytes=1024-` 和 `If-Range: <原 ETag>`，异步任务仍携带原目录标识。
+
+- 收到 206 时，核对 `ETag`、`Content-Range` 起点、总长度和实际字节数后再拼接。
+- 收到 200 时，用完整文件替换之前的部分内容。文件版本改变、弱校验值或不支持的范围单位均会返回完整文件。
+- 无效、越界或多段字节范围返回 416 和 `Content-Range: bytes */文件长度`。请检查本地文件及任务版本。
+
+异步目录仅开放已成功发布的视频和可选的审计文件。启用密钥或输入目录限制后，同步下载也只开放已标记发布的产物。切换配置前请先下载旧的同步结果，旧目录可能缺少发布标记。
 
 ### 幂等与工作目录标识
 
-- 同一 ID 重复提交会核验上传字节和请求参数，文件名及内部上传路径不计入指纹。完全一致返回原任务（HTTP 200），内容不同返回 HTTP 409 `JOB_INPUT_CONFLICT`。
+- 服务端在上传落盘时同步计算视频摘要。同一 ID 重复提交会核验上传字节和请求参数，文件名及内部上传路径不计入指纹。完全一致返回原任务（HTTP 200），内容不同返回 HTTP 409 `JOB_INPUT_CONFLICT`。
 - 同一 ID 正在接收时，并发重复提交返回 HTTP 409 `JOB_RECEIVING`。
 - 提交响应丢失时先查询原 ID。实例不可达、查询 404 或状态 `unknown` 都不能证明原任务从未执行。
 - 上传或校验失败可能已占用 ID。查询确认 `failed` 且 `error.code=RECEIVE_INTERRUPTED` 后，修正请求并使用新 ID。再次提交原 ID 可能得到 `409 JOB_STATE_UNKNOWN`。
@@ -237,11 +249,24 @@ print(target)
 - 异步上传总时限由 `VSR_ASYNC_RECEIVE_TIMEOUT_SECONDS` 控制，默认 3600 秒。超时返回 HTTP 408。
 - 状态文件损坏时按 `unknown` 处理，错误码 `JOB_STATE_UNREADABLE`。结果无法确认时可能返回 `RESULT_UNCERTAIN`。请先核实原任务，再决定是否使用新 ID。
 
+### 处理耗时
+
+同步成功响应和已执行的异步任务终态可包含 `timings_seconds`。单位为秒，未执行或未计时的阶段可能为 0。旧任务可能没有该字段。
+
+| 字段 | 含义 |
+|---|---|
+| `queue` | 同步等待处理锁的时间，异步从排队到开始执行的等待时间 |
+| `ocr` | 区域定位、擦除检测及复检中的 OCR 调用耗时 |
+| `inference` | STTN、LaMa 或 ProPainter 修复模型调用耗时 |
+| `encoding` | 向 FFmpeg 写帧、等待编码完成和封装音轨的耗时 |
+
+FFmpeg 可与推理同时运行。各项不覆盖上传、全部解码和其他处理开销，请勿相加估算总时长。同步总耗时见 `elapsed_seconds`。
+
 ### 保留与清理
 
-非活跃任务目录默认保留 6 小时，清理时一并删除输入、输出和 `.async-job.json`。上传、排队、运行、同步处理及已打开的下载受到保护。状态不可读的目录跳过自动清理。清理后查询返回 404，原 ID 的幂等记录随之失效。
+同步成功响应和有时间记录的异步终态提供 `expires_at`，以 Unix 秒表示预计过期时间。请在此之前下载，实际清理时间受定期扫描和活跃保护影响。非活跃任务目录默认保留 6 小时，清理时一并删除输入、输出和 `.async-job.json`。上传、排队、运行、同步处理及已打开的下载受到保护。状态不可读的目录跳过自动清理。清理后查询返回 404，原 ID 的幂等记录随之失效。
 
-磁盘可用空间不超过 10% 时输出 `vsr_disk_low` 日志。可在现有日志监控中配置告警。
+接收 multipart 前，服务按工作盘实时余量检查本次和并发上传的 `Content-Length`，并为每个待处理的异步任务估留一份与输入相当的输出空间。磁盘保留量取总容量的 10% 与 2 GiB 的较小值。预计不足时返回 507，新异步任务不会占用 ID。预算只覆盖上传和估算的输出，实际输出、临时映射文件、服务端路径复制或远程拉取仍可能耗尽磁盘。工作盘可用空间不超过 10% 或上传空间不足时可见 `vsr_disk_low` 日志。
 
 ## 同步擦除
 
@@ -300,7 +325,9 @@ curl --fail --location "$(jq -er '.download_url' result.json)" -o output.mp4
   "auto_detected_area": false,
   "options": {"mode": "sttn"},
   "fallback_triggered": false,
-  "elapsed_seconds": 123.4
+  "elapsed_seconds": 123.4,
+  "timings_seconds": {"queue": 1.5, "ocr": 37.2, "inference": 65.1, "encoding": 9.8},
+  "expires_at": 1798617442.86
 }
 ```
 
@@ -353,6 +380,8 @@ curl --fail --location "$(jq -er '.download_url' result.json)" -o output.mp4
 | `sttn_band_margin` | `80`，0–400 | STTN 掩膜裁剪带上下文。`0` 使用环境变量 |
 | `propainter_max_load_num` | `70`，2–180 | 传统 ProPainter 单次装载帧数。Glyph 固定 80/20 窗口 |
 | `lama_super_fast` | `false` | 仅整区 LaMa 路径（`lama_area` 或 `lama_rect` 修边）改用 OpenCV Telea，不加载 LaMa 权重 |
+
+STTN_DET 先过滤不符合长宽条件的框。若全部被过滤，同样按空检测处理。字幕换位时，联合掩膜只用于定位裁剪带，模型输入和合成按每帧所属字幕段的框处理。位置不变的连续帧复用掩膜。
 
 STTN_DET 按掩膜带高度加上下 margin 裁剪，至少覆盖模型输入高度并裁到帧内。区间包含首尾检测帧，长段按上限均分为连续批次。缩小掩膜时保留非零覆盖，合成时核心完全替换，外侧按 sigma=2 羽化。增大输入尺寸会增加显存和计算量，建议先检查 OCR 框再调尺寸。
 
@@ -449,19 +478,24 @@ curl --fail-with-body -sS http://127.0.0.1:6006/api/detect-subtitle-area \
 | HTTP | `error_code` | 建议操作 |
 |---|---|---|
 | 400 | `INVALID_REQUEST` | 按提示检查参数类型、坐标、任务 ID、Glyph 组合和请求格式 |
+| 401 | `UNAUTHORIZED` | 设置有效的 Bearer 凭据 |
+| 403 | `SOURCE_FORBIDDEN` | 改用上传，或使用允许目录中的文件 |
 | 404 | `NOT_FOUND`、`JOB_NOT_FOUND`、`FILE_NOT_FOUND` | 核对路由、原工作目录、任务保留时间和完整文件名 |
 | 408 | `UPLOAD_TIMEOUT` | 异步上传超时，先查询原 ID |
 | 409 | `JOB_RECEIVING`、`JOB_STATE_UNKNOWN` | 暂停提交，按原 ID 查询 |
 | 409 | `JOB_INPUT_CONFLICT`、`JOB_ID_IN_USE` | 检查是否修改过提交内容或复用了同步任务 ID |
 | 409 | `JOB_STORE_MISMATCH` | 找回原工作目录对应的服务，保留原标识 |
 | 409 | `QUEUE_DEADLINE_INVALID` | `queue_deadline_at` 应为有限的 Unix 秒数，检查原 ID 后再提交 |
+| 409 | `JOB_NOT_CANCELLABLE` | 查询任务状态，只有排队或运行中的任务可以取消 |
 | 411 | `LENGTH_REQUIRED` | 提供正确的 Content-Length |
 | 413 | `PAYLOAD_TOO_LARGE` | 检查请求体、上传或远程视频大小上限 |
+| 416 | `RANGE_NOT_SATISFIABLE` | 检查下载偏移和文件总长度，仅请求一段字节 |
 | 422 | `SUBTITLE_DETECTION_FAILED` | STTN 或 blur_cover 未获得可用的字幕检测结果。检查选区和 OCR 配置 |
 | 429 | `QUEUE_FULL` | 该次未受理，按 `Retry-After` 退避重试 |
 | 499 | `CLIENT_DISCONNECTED` | 检查上传连接和超时 |
 | 500 | `INTERNAL_ERROR` | 保存请求 ID。异步提交先查原任务，避免重复执行 |
 | 502 | `VIDEO_FETCH_FAILED` | 检查视频 URL 在服务端是否可访问 |
+| 507 | `INSUFFICIENT_STORAGE` | 等待空间释放或扩容。若上传中断，先查原 ID 再决定是否重试 |
 
 ### 异步任务失败
 
@@ -481,6 +515,8 @@ curl --fail-with-body -sS http://127.0.0.1:6006/api/detect-subtitle-area \
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `HOST` / `PORT` | `127.0.0.1` / `6006` | API 监听地址。容器内必须使用 `0.0.0.0` |
+| `VSR_API_KEY` | 空 | 服务端和客户端共享的 Bearer 密钥，空值关闭鉴权 |
+| `VSR_API_INPUT_ROOT` | 空 | 允许读取的服务端目录。设置目录或密钥均会禁用 HTTP(S) 视频来源 |
 | `VSR_API_WORK_DIR` | 系统临时目录下 `video_subtitle_remover_api` | 任务和异步状态工作目录 |
 | `VSR_API_MAX_UPLOAD_MB` / `VSR_API_MAX_DOWNLOAD_MB` | `2048` / `2048` | 上传和远程下载大小上限 |
 | `VSR_API_DOWNLOAD_TIMEOUT` | `300` | 远程视频下载超时秒数 |

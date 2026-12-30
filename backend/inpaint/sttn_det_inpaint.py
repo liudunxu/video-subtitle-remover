@@ -1,4 +1,5 @@
 import os
+from itertools import groupby
 from typing import List
 
 import cv2
@@ -7,11 +8,23 @@ import numpy as np
 from backend.inpaint.sttn.network_sttn import InpaintGenerator
 from backend.inpaint.utils.sttn_utils import STTNInference
 from backend.tools.inpaint_tools import (
-    get_inpaint_area_by_mask, get_band_driven_split_h, resize_mask_coverage, resolve_sttn_det_input_size,
+    create_mask, get_inpaint_area_by_mask, get_band_driven_split_h, resize_mask_coverage, resolve_sttn_det_input_size,
 )
 from backend.tools.video_io import original_bands
 
 FEATHER_SIGMA = 2.0
+
+
+def _band_masks(input_mask, y0, y1, count, frame_boxes):
+    """Yield one full-resolution crop at a time. Only resized masks live across inference."""
+    if frame_boxes is None:
+        yield slice(0, count), input_mask[y0:y1]
+        return
+    start = 0
+    for coords, run in groupby(frame_boxes):
+        stop = start + sum(1 for _ in run)
+        yield slice(start, stop), create_mask(input_mask.shape, coords)[y0:y1]
+        start = stop
 
 
 class STTNDetInpaint(STTNInference):
@@ -45,11 +58,14 @@ class STTNDetInpaint(STTNInference):
         except (TypeError, ValueError):
             self.band_margin = 40
 
-    def __call__(self, input_frames: List[np.ndarray], input_mask: np.ndarray, *, inplace=False):
+    def __call__(self, input_frames: List[np.ndarray], input_mask: np.ndarray, *, inplace=False, frame_boxes=None):
         """
         :param input_frames: 原视频帧
-        :param mask: 字幕区域mask
+        :param input_mask: 固定字幕掩膜，或仅用于选取裁剪带的联合掩膜
+        :param frame_boxes: 字幕位置变化时，各帧实际修复的框
         """
+        if frame_boxes is not None and len(frame_boxes) != len(input_frames):
+            raise ValueError('Expected one box list per STTN frame')
         height, width = input_mask.shape
         split_h = get_band_driven_split_h(input_mask, height, width, self.band_margin)
         split_h = min(max(split_h, self.model_input_height), height)
@@ -57,18 +73,23 @@ class STTNDetInpaint(STTNInference):
         size = (self.model_input_width, self.model_input_height)
         output = input_frames if inplace else [frame.copy() for frame in input_frames]
         for y0, y1, frames in original_bands(input_frames, areas, inplace, size):
-            # The whole batch shares this mask. Keep thin strokes when downsampling.
-            mask = input_mask[y0:y1]
-            scaled_mask = resize_mask_coverage(mask, size)
-            predictions = self.inpaint(frames, [scaled_mask] * len(frames))
-            core = (mask > 127).astype(np.float32)
-            alpha = np.maximum(core, cv2.GaussianBlur(core, (0, 0), FEATHER_SIGMA))[:, :, None]
-            x, y, w, h = cv2.boundingRect((alpha[:, :, 0] > 0).astype(np.uint8))
-            alpha = alpha[y:y+h, x:x+w]
-            background = 1 - alpha
-            for frame, prediction in zip(output, predictions, strict=True):
-                fill = cv2.resize(prediction, (width, y1-y0))[y:y+h, x:x+w]
-                fill = cv2.cvtColor(fill.astype(np.uint8, copy=False), cv2.COLOR_RGB2BGR)
-                region = frame[y0+y:y0+y+h, x:x+w]
-                region[:] = alpha * fill + background * region
+            masks = []
+            for span, mask in _band_masks(input_mask, y0, y1, len(frames), frame_boxes):
+                masks.extend([resize_mask_coverage(mask, size)] * (span.stop - span.start))
+            predictions = self.inpaint(frames, masks)
+            if len(predictions) != len(frames):
+                raise RuntimeError('STTN returned incomplete predictions')
+            for span, mask in _band_masks(input_mask, y0, y1, len(frames), frame_boxes):
+                if frame_boxes is not None and not mask.any():
+                    continue
+                core = (mask > 127).astype(np.float32)
+                alpha = np.maximum(core, cv2.GaussianBlur(core, (0, 0), FEATHER_SIGMA))[:, :, None]
+                x, y, w, h = cv2.boundingRect((alpha[:, :, 0] > 0).astype(np.uint8))
+                alpha = alpha[y:y+h, x:x+w]
+                background = 1 - alpha
+                for frame, prediction in zip(output[span], predictions[span], strict=True):
+                    fill = cv2.resize(prediction, (width, y1-y0))[y:y+h, x:x+w]
+                    fill = cv2.cvtColor(fill.astype(np.uint8, copy=False), cv2.COLOR_RGB2BGR)
+                    region = frame[y0+y:y0+y+h, x:x+w]
+                    region[:] = alpha * fill + background * region
         return output

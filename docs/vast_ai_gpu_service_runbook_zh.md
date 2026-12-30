@@ -99,31 +99,40 @@ python scripts/vast_ai_manager.py health "$BASE_URL"
 
 ## 3. 健康检查与版本核对
 
+公网部署请限制来源并启用 HTTPS。建议通过容器环境注入独立的 `VSR_API_KEY`，客户端使用同一个密钥。实例管理脚本不会自动配置服务鉴权，切勿将 Vast.ai 管理密钥用作服务凭据。默认不设置服务密钥时，服务允许匿名访问和读取服务端文件。详见[鉴权与视频来源](api.md#鉴权与视频来源)。
+
+下例使用 Bash。启用密钥时请将 `BASE_URL` 设为可信的 HTTPS 服务地址，避免向明文公网端口发送凭据。
+
 ```bash
+auth=()
+if [[ -n "$VSR_API_KEY" ]]; then
+  auth=(-H "Authorization: Bearer $VSR_API_KEY")
+fi
 curl -fsS "$BASE_URL/health"
-curl -fsS "$BASE_URL/api/status"
-curl -fsS "$BASE_URL/api/capabilities"
+curl -fsS "${auth[@]}" "$BASE_URL/api/status"
+curl -fsS "${auth[@]}" "$BASE_URL/api/capabilities"
 ```
 
 | 检查目的 | 字段与判断 |
 |---|---|
 | 确认运行版本 | `/health` 或 `/api/status` 的 `runtime_commit_id` 是实际运行提交，`image_commit_id` 是镜像构建提交 |
 | 查明代码来源 | `runtime_source=git` 表示启动时同步成功，`image` 表示使用镜像代码。`unknown` 时结合启动日志核实 |
-| 确认任务归属 | `/api/capabilities` 提供 `job_store_id`。保存后在异步提交、查询和下载时传 `X-Job-Store-Id` |
+| 确认任务归属 | `/api/capabilities` 提供 `job_store_id`。保存后在异步提交、查询、取消和下载时传 `X-Job-Store-Id` |
 | 查看容量 | `/api/status` 的 `disk_free_gb` 是工作目录所在磁盘的余量。`active_jobs` 是内存进度记录数，可能包含已完成项，不能据此判断队列是否已清空 |
 
-`/health` 不执行实际模型推理。服务默认无认证，公网端口应限制来源，传输敏感视频前请配置 HTTPS 和访问控制。
+`/health` 保持匿名访问，不执行实际模型推理。
 
 ## 4. 最小端到端验证
 
-在本地仓库使用 `test/test.mp4` 和 [jq](https://jqlang.org/)，`BASE_URL` 沿用上一步的实际公网地址。
+在本地仓库使用 `test/test.mp4` 和 [jq](https://jqlang.org/)，沿用上一步的 `BASE_URL` 和 `auth`。从同步响应中取任务 ID 和文件名，始终向同一个服务请求结果。
 
 ```bash
-curl --fail-with-body -sS "$BASE_URL/api/remove-subtitle" \
+curl --fail-with-body -sS "${auth[@]}" "$BASE_URL/api/remove-subtitle" \
   -F 'video=@test/test.mp4;type=video/mp4' \
   -F 'payload={"sub_area":[382,469,0,852],"options":{"mode":"sttn","ocr_preset":"fast"}}' \
   -o smoke-result.json &&
-curl -fsSL "$(jq -er '.download_url' smoke-result.json)" -o smoke-output.mp4
+artifact=$(jq -er '"/download/" + .job_id + "/" + .filename' smoke-result.json) &&
+curl -fsS "${auth[@]}" "$BASE_URL$artifact" -o smoke-output.mp4
 ```
 
 1. 检查 `ok=true` 和 `fallback_triggered=false`，确认未触发整区重绘。

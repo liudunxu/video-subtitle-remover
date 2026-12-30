@@ -15,6 +15,7 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend.config import config, InpaintMode, SubtitleDetectMode
+from backend.job_control import check_cancelled
 from backend.tools.hardware_accelerator import HardwareAccelerator, prefetch_limit
 from backend.tools.common_tools import is_video_or_image, is_image_file, get_readable_path, read_image
 from backend.tools.inpaint_tools import create_mask, batch_generator, expand_frame_ranges
@@ -107,10 +108,13 @@ class SubtitleRemover:
     def video_inpaint(self, tbar, model=None):
         detector = getattr(self, 'sub_detector', None) or SubtitleDetect(self.video_path, self.sub_areas)
         boxes = detector.find_subtitle_frame_no(sub_remover=self)
+        mode = config.inpaintMode.value
+        sttn = mode == InpaintMode.STTN_DET
+        if sttn:
+            boxes = SubtitleDetect.editable_boxes(boxes)
         if not boxes:
             raise ValueError('未检测到任何字幕，请检查文件和选区')
         intervals = detector.find_continuous_ranges_with_same_mask(boxes)
-        mode = config.inpaintMode.value
         propainter = mode == InpaintMode.PROPAINTER
         inplace = model is None and mode != InpaintMode.OPENCV
         if propainter:
@@ -121,7 +125,8 @@ class SubtitleRemover:
                 model = self._video_model()
             intervals = expand_frame_ranges(intervals, config.subtitleTimelineBackwardFrameCount.value,
                                             config.subtitleTimelineForwardFrameCount.value)
-            intervals = detector.filter_and_merge_intervals(intervals, config.sttnReferenceLength.value)
+            intervals = detector.filter_and_merge_intervals(intervals, config.sttnReferenceLength.value,
+                                                            frame_boxes=boxes if sttn else None)
             if mode == InpaintMode.LAMA:
                 limit = model.batch_size
             elif mode == InpaintMode.OPENCV:
@@ -146,14 +151,26 @@ class SubtitleRemover:
 
                 # OCR intervals are one-based and inclusive. Batch indices before decoding.
                 numbers = range(index, ends[index]+1)
+                previous_coords = None
                 if propainter:
-                    coords = boxes[index]
-                else:
+                    mask = create_mask(self.mask_size, boxes[index])
+                elif not sttn:
                     coords = list(dict.fromkeys(
                         tuple(box) for i in numbers for box in boxes.get(i, ()) if SubtitleDetect.passes_shape_filter(box)
                     ))
-                mask = create_mask(self.mask_size, coords)
+                    mask = create_mask(self.mask_size, coords)
                 for chunk in batch_generator(numbers, limit):
+                    check_cancelled()
+                    frame_boxes = None
+                    if sttn:
+                        coords = boxes[chunk[0]]
+                        if any(boxes[i] != coords for i in chunk):
+                            # The union locates crop bands only. Each frame keeps its own holes.
+                            frame_boxes = [boxes[i] for i in chunk]
+                            coords = list(dict.fromkeys(tuple(box) for group in frame_boxes for box in group))
+                        if previous_coords != coords:
+                            mask = create_mask(self.mask_size, coords)
+                            previous_coords = coords
                     first = frame if chunk[0] == index else None
                     with reader.batch(len(chunk), self.mask_size, first) as batch:
                         if len(batch) != len(chunk):
@@ -161,10 +178,13 @@ class SubtitleRemover:
                         index = chunk[-1]
                         if propainter and len(batch) == 1:
                             results = [self.lama_inpaint.inpaint(batch[0], mask)]
+                        elif frame_boxes is not None:
+                            results = model(batch, mask, inplace=inplace, frame_boxes=frame_boxes)
                         else:
                             if model is None:
                                 model = self._video_model()
                             results = model(batch, mask, inplace=True) if inplace else model(batch, mask)
+                        check_cancelled()
                         if len(results) != len(batch):
                             raise RuntimeError('Model returned incomplete video frames')
                         for result in results:

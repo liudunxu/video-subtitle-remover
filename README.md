@@ -22,6 +22,8 @@
 
 ## 安装
 
+已有可用的云端服务时，直接用 [Python 客户端](#python-客户端)上传视频。本机只需 Python 3.11 或 3.12 和客户端脚本。
+
 使用 [uv](https://docs.astral.sh/uv/getting-started/installation/) 和 Python 3.11 或 3.12。请安装带 `libx264` 的新版 [FFmpeg](https://ffmpeg.org/download.html)，确保 `ffmpeg` 和 `ffprobe` 都在 PATH。程序优先使用这对系统工具，源码仓库附带部分平台的备用二进制文件。首次使用 LaMa 或 ProPainter 时会在对应模型目录内合并权重分片，需要写权限。
 
 ```bash
@@ -43,8 +45,6 @@ uv sync --python 3.12 --extra cpu
 
 默认自动选择硬件。Paddle 和 PyTorch 分别检测可用设备，程序根据 CPU 配额、可用内存和显存调整线程数、预取量和推理批量。要强制 OCR 和修复都使用 CPU，在工作目录的 `config/config.json` 中将 `Main.HardwareAcceleration` 设为 `false` 后重启。详见[设备选择与资源占用](docs/architecture.md#设备选择与资源占用)。
 
-HTTP 队列依赖 POSIX 文件锁。服务默认无认证且可读取服务端文件和远程 URL，建议绑定本机地址。对外提供服务前请配置鉴权、网络隔离和上传限制。
-
 只想先验证环境时，可用下方命令截取 12 帧。将后续示例的 `test/test.mp4` 换成 `preview.mp4` 即可。检查画质请使用包含换字、运动与切镜的长片段。
 
 ```bash
@@ -62,11 +62,30 @@ uv run --no-sync vsr-cli --help
 
 ## HTTP API
 
+HTTP 队列依赖 POSIX 文件锁。在本机启动服务时，建议只监听回环地址。
+
 ```bash
 uv run --no-sync vsr-api --host 127.0.0.1 --port 6006
 ```
 
-在另一个终端中运行以下示例。下载示例用 [jq](https://jqlang.org/) 读取 JSON。选区按原视频的 `[ymin, ymax, xmin, xmax]` 排列，原点在左上角。
+**对外部署前**，请启用 HTTPS、限制访问来源和上传大小，并在服务端设置环境变量 `VSR_API_KEY`。默认无认证，服务可读取本地文件和远程 URL。设置密钥后，健康检查仍公开，其他请求需要 Bearer 凭据，视频默认只接受上传。若需读取服务端文件，将 `VSR_API_INPUT_ROOT` 指向专用输入目录。设置该目录也会禁用远程 URL。详见 [API 环境变量](docs/api.md#环境变量)。
+
+### Python 客户端
+
+在另一终端运行[标准库脚本](scripts/remove_subtitles.py)。使用云服务时，把 `BASE` 换成可信的 HTTPS 地址，并通过客户端环境变量 `VSR_API_KEY` 提供同一密钥。脚本会分块上传、按 `Retry-After` 轮询并下载。默认自动定位字幕，用 STTN 擦除。
+
+```bash
+BASE=http://127.0.0.1:6006
+python3 scripts/remove_subtitles.py --base-url "$BASE" --input test/test.mp4 --output cleaned.mp4
+```
+
+- 使用 Glyph 时追加 `--payload '{"options":{"mask_strategy":"glyph"}}'`。其他参数见[擦除选项](docs/api.md#擦除-options)。
+- 上传前会打印 `--job-id` 和 `--store-id`。断线或轮询超时后，保持服务地址和输出路径不变，用打印的两项替换 `--input test/test.mp4`，去掉 `--payload`。这样只查询原任务和下载结果。默认轮询上限为 3600 秒，可用 `--timeout` 调整。
+- 下载中断时保留 `cleaned.mp4.part` 和 `cleaned.mp4.part.json`。恢复时会校验 ETag，文件版本变化时从头下载。**下载完整后会替换已有的同名输出**，不同任务请使用不同输出路径。
+
+### 本机同步请求
+
+下例用于未启用认证的本机服务，使用 [jq](https://jqlang.org/) 读取 JSON。选区按原视频的 `[ymin, ymax, xmin, xmax]` 排列，原点在左上角。
 
 ```bash
 BASE=http://127.0.0.1:6006
@@ -77,12 +96,10 @@ curl --fail-with-body -sS "$BASE/api/remove-subtitle" \
   -F 'video=@test/test.mp4;type=video/mp4' \
   -F 'payload={"sub_area":[382,469,0,852],"options":{"mode":"sttn","ocr_preset":"fast"}}' \
   -o result.json &&
-  curl -fsSL "$(jq -er '.download_url' result.json)" -o cleaned.mp4
+  curl -fsS "$(jq -er '.download_url' result.json)" -o sync-cleaned.mp4
 ```
 
-`test/test.mp4` 是 852×480 的样片。换成自己的视频时请重新确定坐标，或省略 `sub_area`。同步请求会等待处理锁和封装完成。**长片建议使用[异步提交与下载](docs/api.md#异步擦除)**，断线后用原任务 ID 和工作目录标识查询。
-
-接入应用时可直接使用 [Python 轮询与下载示例](docs/api.md#python-异步调用)，或将 [OpenAPI 3.1 文件](docs/openapi.yaml) 导入 API 调试工具。
+`test/test.mp4` 是 852×480 的样片。换成自己的视频时请重新确定坐标，或省略 `sub_area`。同步请求会等待处理锁和封装完成。长片建议使用[异步提交与下载](docs/api.md#异步擦除)。接入应用时参阅 [API 参考](docs/api.md)，或将 [OpenAPI 3.1 文件](docs/openapi.yaml) 导入调试工具。
 
 ## 输出和部署
 

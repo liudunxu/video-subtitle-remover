@@ -12,6 +12,7 @@ from backend.inpaint.video.model.modules.flow_comp_raft import RAFT_bi
 from backend.inpaint.video.model.recurrent_flow_completion import RecurrentFlowCompleteNet
 from backend.inpaint.video.model.propainter import InpaintGenerator
 from backend.inpaint.model_cache import load_weights
+from backend.job_control import check_cancelled, measure
 from backend.inpaint.utils.sttn_utils import frames_to_tensor
 from backend.tools.hardware_accelerator import memory_limited_batch
 from backend.tools.inpaint_tools import get_inpaint_area_by_mask
@@ -157,6 +158,7 @@ class PropainterInpaint:
         model = model.to(self.device).eval()
         return model
 
+    @measure("inference")
     @torch.inference_mode()
     def inpaint(self, frames, mask):
         if not isinstance(frames[0], np.ndarray):
@@ -192,6 +194,7 @@ class PropainterInpaint:
                 shape = (1, video_length - 1, 2, h, w)
                 gt_flows_bi = (frames.new_empty(shape), frames.new_empty(shape))
                 for start in range(0, video_length - 1, pairs):
+                    check_cancelled()
                     stop = min(video_length - 1, start + pairs)
                     gt_flows_bi[0][:, start:stop], gt_flows_bi[1][:, start:stop] = self.fix_raft(
                         frames[:, start:stop+1], iters=self.raft_iter)
@@ -204,11 +207,13 @@ class PropainterInpaint:
 
             # Both stages use the same dilation and read the mask without modifying it.
             flow_masks = masks_dilated
+            check_cancelled()
             flow_length = gt_flows_bi[0].size(1)
             if flow_length > self.sub_video_length:
                 pred_flows_f, pred_flows_b = [], []
                 pad_len = 5
                 for f in range(0, flow_length, self.sub_video_length):
+                    check_cancelled()
                     s_f = max(0, f - pad_len)
                     e_f = min(flow_length, f + self.sub_video_length + pad_len)
                     pad_len_s = max(0, f) - s_f
@@ -232,6 +237,7 @@ class PropainterInpaint:
             del gt_flows_bi
 
             # ---- image propagation ----
+            check_cancelled()
             masked_frames = frames.mul_(1 - masks_dilated)
             del frames
             # ensure a minimum of 100 frames for image propagation
@@ -240,6 +246,7 @@ class PropainterInpaint:
                 updated_frames, updated_masks = [], []
                 pad_len = 10
                 for f in range(0, video_length, subvideo_length_img_prop):
+                    check_cancelled()
                     s_f = max(0, f - pad_len)
                     e_f = min(video_length, f + subvideo_length_img_prop + pad_len)
                     pad_len_s = max(0, f) - s_f
@@ -278,6 +285,7 @@ class PropainterInpaint:
 
         # ---- feature propagation + transformer ----
         for f in range(0, video_length, neighbor_stride):
+            check_cancelled()
             start = max(0, f - neighbor_stride)
             stop = min(video_length, f + neighbor_stride + 1)
             targets = [i for i in range(start, stop) if active[i]]

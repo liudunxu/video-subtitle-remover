@@ -9,6 +9,7 @@ from .model_config import ModelConfig
 from .common_tools import cpu_thread_limit, get_readable_path
 from .ocr import get_coordinates
 from backend.config import config
+from backend.job_control import check_cancelled, measure
 from backend.scenedetect import scene_detect
 from backend.scenedetect.detectors import ContentDetector
 from backend.tools.inpaint_tools import is_frame_number_in_ab_sections
@@ -201,6 +202,7 @@ class SubtitleDetect:
         keep = [i for i, score in enumerate(scores) if float(score) >= float(self._score_filter_min)]
         return dt_polys[keep]
 
+    @measure('ocr')
     def detect_subtitle(self, img):
         temp_list = []
         areas = self.sub_areas or []
@@ -235,6 +237,7 @@ class SubtitleDetect:
         sections = sub_remover.ab_sections if sub_remover else None
         try:
             while video_cap.grab():
+                check_cancelled()
                 index = current_frame_no
                 current_frame_no += 1
                 tbar.update(1)
@@ -252,6 +255,7 @@ class SubtitleDetect:
         finally:
             video_cap.release()
             tbar.close()
+            self.release_model()
         self.decoded_frame_count = current_frame_no
         # 阶段2：插值填充 — 两个采样帧之间都有字幕时，中间帧也标记为有字幕
         subtitle_frame_no_box_dict = {}
@@ -272,7 +276,6 @@ class SubtitleDetect:
         if sub_remover:
             sub_remover.append_output('[结束] 查找字幕完成...')
         self._frame_no_box_cache = subtitle_frame_no_box_dict
-        self.release_model()
         return subtitle_frame_no_box_dict
 
     @staticmethod
@@ -328,6 +331,20 @@ class SubtitleDetect:
         x0, x1, y0, y1 = box
         return y1-y0 - (x1-x0) <= config.subtitleYXAxisDifferencePixel.value
 
+    @staticmethod
+    def editable_boxes(boxes):
+        """Keep only frames STTN can edit, without changing the cached OCR result."""
+        editable = {}
+        previous = accepted = None
+        for number, regions in boxes.items():
+            # unify_regions shares the same list throughout each stable run.
+            if regions is not previous:
+                accepted = [box for box in regions if SubtitleDetect.passes_shape_filter(box)]
+                previous = regions
+            if accepted:
+                editable[number] = accepted
+        return editable
+
     def unify_regions(self, raw_regions):
         """连续相似帧逐框取并集，始终用该段首帧判断偏移，避免逐帧漂移。"""
         unified = {}
@@ -361,10 +378,11 @@ class SubtitleDetect:
         return ranges
 
     @staticmethod
-    def filter_and_merge_intervals(intervals, target_length):
+    def filter_and_merge_intervals(intervals, target_length, *, frame_boxes=None):
         """
         合并传入的字幕起始区间，确保区间大小最低为STTN_REFERENCE_LENGTH
-        复杂度 O(n log n)
+        传入 STTN 帧框字典时，先为扩展帧补上所属字幕段的框，再合并推理区间。
+        复杂度 O(n log n)，补帧额外遍历扩展区间。
         """
         if not intervals:
             return []
@@ -383,6 +401,12 @@ class SubtitleDetect:
                 expanded.append((new_start, new_end))
             else:
                 expanded.append((start, end))
+        if frame_boxes is not None:
+            for start, end in expanded:
+                numbers = range(start, end + 1)
+                regions = next(frame_boxes[i] for i in numbers if i in frame_boxes)
+                for i in numbers:
+                    frame_boxes.setdefault(i, regions)
         # 一次遍历：合并重叠或相邻的短区间 O(n)
         merged = [expanded[0]]
         for start, end in expanded[1:]:

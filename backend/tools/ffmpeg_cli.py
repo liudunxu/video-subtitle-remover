@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 from backend.config import BASE_DIR
+from backend.job_control import check_cancelled, measure
 from .common_tools import merge_big_file_if_not_exists
 
 
@@ -40,8 +41,10 @@ class FFmpegCLI:
                     setattr(self, name, str(binary))
 
 
+@measure("encoding")
 def mux_audio_onto_video(video_only_path, audio_source_path, dest_path, timeout=600):
     """Copy the encoded video once, restoring the original A/V start offset."""
+    check_cancelled()
     cli = FFmpegCLI.instance()
 
     def streams_for(path):

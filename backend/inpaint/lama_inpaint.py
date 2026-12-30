@@ -4,6 +4,7 @@ import torch
 import numpy as np
 from PIL import Image
 from backend.inpaint.model_cache import load_weights
+from backend.job_control import check_cancelled, measure
 from backend.inpaint.utils.lama_util import prepare_img_and_mask, get_image, pad_img_to_modulo
 from backend.tools.inpaint_tools import get_inpaint_area_by_mask
 from backend.tools.hardware_accelerator import memory_limited_batch
@@ -17,6 +18,7 @@ class LamaInpaint:
                                   lambda: torch.jit.load(model_path, map_location=device).eval())
         self.device = device
 
+    @measure("inference")
     def inpaint(self, image: Union[Image.Image, np.ndarray], mask: Union[Image.Image, np.ndarray]):
         if isinstance(image, np.ndarray):
             orig_height, orig_width = image.shape[:2]
@@ -30,6 +32,7 @@ class LamaInpaint:
             cur_res = cur_res[:orig_height, :orig_width]
             return cur_res
 
+    @measure("inference")
     @torch.inference_mode()
     def __call__(self, input_frames: List[np.ndarray], input_mask: np.ndarray, *, inplace=False):
         height, width = input_mask.shape
@@ -42,6 +45,7 @@ class LamaInpaint:
             tensor = torch.from_numpy(padded > 0).to(self.device, dtype=torch.long)
             limit = memory_limited_batch(self.device, self.batch_size, padded.size * 1024)
             for start in range(0, len(frames), limit):
+                check_cancelled()
                 batch = frames[start:start+limit]
                 images = np.stack([pad_img_to_modulo(get_image(frame), 8) for frame in batch])
                 inputs = torch.from_numpy(images).to(self.device)

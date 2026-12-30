@@ -1,7 +1,10 @@
 """Exercise headers, JSON and multipart over HTTP without loading models."""
+import errno
 import json
 import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -9,6 +12,7 @@ import yaml
 
 import api
 from async_jobs import PROCESSING_FIELDS, AsyncJobs
+from backend.job_control import check_cancelled, measure
 
 
 @pytest.fixture
@@ -18,6 +22,8 @@ def service(tmp_path, monkeypatch):
         return {"download_url": f"/download/{job_id}/clean.mp4"}
 
     manager = AsyncJobs(tmp_path, process, lambda _: None, threading.RLock(), max_pending=1)
+    monkeypatch.setattr(api, "API_KEY", "")
+    monkeypatch.setattr(api, "INPUT_ROOT", "")
     monkeypatch.setattr(api, "WORK_DIR", tmp_path)
     monkeypatch.setattr(api, "_ASYNC_MANAGERS", {tmp_path.resolve(): manager})
     monkeypatch.setattr(api, "_ACTIVE_JOBS", {})
@@ -30,6 +36,7 @@ def service(tmp_path, monkeypatch):
         finally:
             server.shutdown()
             thread.join()
+            manager.queue.join()
             manager.owner_file.close()
 
 
@@ -139,9 +146,153 @@ def test_download_uses_exact_output_name_and_rejects_hidden_or_nested_files(serv
     stem = "a" * 156
     (directory / (stem + ".mp4")).write_bytes(b"source")
     (directory / (stem + "_no_sub.mp4")).write_bytes(b"clean")
-    (directory / ".async-job.json").write_bytes(b"private")
     url = base + "/download/sync/"
     assert requests.get(url + stem + "_no_sub.mp4", timeout=5).content == b"clean"
-    for name in (".async-job.json", "x%2F" + stem + ".mp4", "a" * 256):
+    (directory / ".hidden").write_bytes(b"private")
+    for name in (".hidden", "x%2F" + stem + ".mp4", "a" * 256):
         response = requests.get(url + name, timeout=5)
         assert response.status_code == 404 and response.json()["error_code"] == "FILE_NOT_FOUND"
+    # A damaged async record cannot fall back to unrestricted legacy sync downloads.
+    (directory / ".async-job.json").write_bytes(b"private")
+    for name in (".async-job.json", stem + "_no_sub.mp4"):
+        assert requests.get(url + name, timeout=5).status_code == 404
+
+
+def test_private_service_and_allowed_sources(service, monkeypatch, tmp_path):
+    base, manager = service
+    monkeypatch.setattr(api, "API_KEY", "test-key")
+    headers = {"Authorization": "Bearer test-key"}
+    for path in ("/health", "/api/health"):
+        assert requests.get(base + path, timeout=5).status_code == 200
+    for path in ("/", "/api/capabilities", "/api/status", "/download/sync/result.mp4"):
+        denied = requests.get(base + path, headers={"Authorization": "Bearer wrong"}, timeout=5)
+        assert denied.status_code == 401 and denied.headers["WWW-Authenticate"] == "Bearer"
+    denied = requests.post(base + "/api/jobs/remove-subtitle", files={"video": b"test"},
+                           headers={"X-Job-Id": "private"}, timeout=5)
+    assert denied.status_code == 401 and manager.public("private") is None
+    caps = requests.get(base + "/api/capabilities", headers=headers, timeout=5).json()["features"]
+    assert caps["local_video_paths"] is caps["remote_video_urls"] is False
+
+    root = tmp_path / "media"
+    root.mkdir()
+    allowed = root / "source.mp4"
+    allowed.write_bytes(b"input")
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(b"private")
+    (root / "link.mp4").symlink_to(outside)
+
+    def detect(url):
+        return requests.post(base + "/api/detect-subtitle-area", headers=headers,
+                             json={"video_url": str(url)}, timeout=5)
+
+    assert detect(allowed).status_code == 403
+    monkeypatch.setattr(api, "INPUT_ROOT", str(root))
+    monkeypatch.setattr(api, "_run_subtitle_area_detection", lambda *_: {"sub_area": None})
+    for url in (outside, (root / "link.mp4").as_uri(), "https://example.invalid/video.mp4"):
+        assert detect(url).json()["error_code"] == "SOURCE_FORBIDDEN"
+    assert detect(allowed.as_uri()).status_code == 200
+
+    def process(payload, job, directory, *args):
+        result = manager.processor(payload, job, directory)
+        return {**result, "filename": "clean.mp4"}
+
+    monkeypatch.setattr(api, "_process_removal", process)
+    response = requests.post(base + "/api/remove-subtitle", headers=headers,
+                             files={"video": ("input.mp4", b"video")}, timeout=5).json()
+    assert response["expires_at"] > time.time()
+    assert set(response["timings_seconds"]) == {"queue", "ocr", "inference", "encoding"}
+    url = base + response["download_url"]
+    assert requests.get(url, headers=headers, timeout=5).content == b"clean"
+    assert requests.get(url.replace("clean.mp4", "input.mp4"), headers=headers, timeout=5).status_code == 404
+
+
+def test_cancel_queued_is_idempotent_and_releases_capacity(service):
+    base, manager = service
+    cancel = base + "/api/jobs/queued/cancel"
+    headers = {"X-Job-Store-Id": manager.store_id}
+
+    def submit(job):
+        return requests.post(base + "/api/jobs/remove-subtitle", headers={"X-Job-Id": job},
+                             files={"video": b"input"}, timeout=5)
+
+    with manager.process_lock:
+        assert submit("queued").status_code == 202
+        assert requests.post(cancel, timeout=5).status_code == 400
+        wrong = requests.post(cancel, headers={"X-Job-Store-Id": "another"}, timeout=5)
+        assert wrong.json()["error_code"] == "JOB_STORE_MISMATCH"
+        assert manager.public("queued")["status"] == "queued" and manager.output_bytes["queued"] > 0
+        for _ in range(2):
+            response = requests.post(cancel, headers=headers, timeout=5)
+            assert response.status_code == 200 and response.json()["done"]
+            assert response.json()["error"]["code"] == "JOB_CANCELLED"
+        assert not manager.inflight and not manager.output_bytes
+        assert submit("queued").json()["error"]["code"] == "JOB_CANCELLED"
+        assert submit("next").status_code == 202
+    manager.queue.join()
+    assert not (manager.jobs / "queued" / "clean.mp4").exists()
+    assert manager.public("next")["status"] == "succeeded"
+    conflict = requests.post(base + "/api/jobs/next/cancel", headers=headers, timeout=5)
+    assert conflict.status_code == 409 and conflict.json()["error_code"] == "JOB_NOT_CANCELLABLE"
+
+
+@pytest.mark.parametrize("cooperative", [True, False])
+def test_cancel_running_prevents_result_publication(service, cooperative):
+    base, manager = service
+    entered, finish = threading.Event(), threading.Event()
+    original = manager.processor
+
+    def process(*args):
+        with measure("inference"):
+            result = original(*args)
+            entered.set()
+            assert finish.wait(5)
+        if cooperative:
+            check_cancelled()
+        return result
+
+    manager.processor = process
+    headers = {"X-Job-Store-Id": manager.store_id, "X-Job-Id": "running"}
+    try:
+        requests.post(base + "/api/jobs/remove-subtitle", headers=headers, files={"video": b"video"}, timeout=5)
+        assert entered.wait(5)
+        response = requests.post(base + "/api/jobs/running/cancel", headers=headers, timeout=5)
+        assert response.status_code == 202 and response.json()["cancel_requested"] is True
+        assert not response.json()["done"] and "Retry-After" in response.headers
+    finally:
+        finish.set()
+    manager.queue.join()
+    state = manager.public("running")
+    assert state["status"] == "failed" and state["error"]["code"] == "JOB_CANCELLED"
+    assert state["timings_seconds"]["inference"] > 0 and not manager.cancellations
+    assert state["expires_at"] == manager._read("running")["updated_at"] + manager.ttl_seconds
+    for name in ("source.mp4", "clean.mp4"):
+        assert requests.get(base + "/download/running/" + name, timeout=5).status_code == 404
+
+
+def test_upload_budget_and_write_failures(service, monkeypatch):
+    base, manager = service
+    usage = SimpleNamespace(total=10_000, free=1_500)
+    monkeypatch.setattr(api.shutil, "disk_usage", lambda _: usage)
+
+    def submit(route):
+        return requests.post(base + "/api/" + route, files={"video": ("clip.mp4", b"video")},
+                             headers={"X-Job-Id": "limited"}, timeout=5)
+
+    with manager.upload_space(400):
+        for route in ("remove-subtitle", "jobs/remove-subtitle", "detect-subtitle-area"):
+            denied = submit(route)
+            assert denied.status_code == 507 and denied.json()["error_code"] == "INSUFFICIENT_STORAGE"
+            assert manager.public("limited") is None
+    assert not manager.upload_bytes and not manager.output_bytes
+    original = Path.open
+
+    def full_disk(path, mode="r", *args, **kwargs):
+        if mode == "xb":
+            raise OSError(errno.ENOSPC, "private path")
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", full_disk)
+    result = submit("jobs/remove-subtitle")
+    assert result.status_code == 507 and "private path" not in result.text
+    assert manager.public("limited")["error"]["code"] == "RECEIVE_INTERRUPTED"
+    assert not manager.upload_bytes and not manager.output_bytes and not manager.inflight

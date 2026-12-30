@@ -1,3 +1,4 @@
+import json
 import tempfile
 import threading
 import time
@@ -8,7 +9,7 @@ from unittest.mock import patch
 import api
 from pathlib import Path
 
-from async_jobs import AsyncJobs, JobConflict
+from async_jobs import AsyncJobs, JobConflict, RequestError, STATE_NAME
 
 
 class QueueTest(unittest.TestCase):
@@ -244,6 +245,53 @@ class QueueTest(unittest.TestCase):
             manager.recover()
             self.assertEqual(manager.public('job')['error']['code'], 'QUEUE_EXPIRED')
             self.assertEqual(calls, [])
+            manager.owner_file.close()
+
+    def test_recovery_rebuilds_budget_and_reclaims_expired_work_before_507(self):
+        with tempfile.TemporaryDirectory() as root:
+            manager = AsyncJobs(root, None, lambda _: None, threading.RLock())
+            directory = manager.jobs / 'pending'
+            directory.mkdir()
+            (directory / 'source.mp4').write_bytes(b'x' * 300)
+            manager._write('pending', {'job_id': 'pending', 'status': 'queued', 'fingerprint': 'abc',
+                                       'payload': {'queue_deadline_at': time.time() + 60}})
+            usage = SimpleNamespace(total=10000, free=1500)
+            with manager.process_lock, patch('async_jobs.shutil.disk_usage', return_value=usage):
+                manager.recover()
+                self.assertEqual(manager.output_bytes, {'pending': 300})
+                with self.assertRaises(RequestError) as denied, manager.upload_space(200, 'next'):
+                    self.fail('output reservations should exceed space')
+                self.assertEqual(denied.exception.status, 507)
+                self.assertIsNone(manager.public('next'))
+                with patch('async_jobs.time.time', return_value=time.time() + 120), manager.upload_space(200, 'next'):
+                    self.assertEqual(manager.public('pending')['error']['code'], 'QUEUE_EXPIRED')
+                    self.assertEqual(manager.output_bytes, {'next': 200})
+                    manager.abandon_receiving('next')
+            manager.queue.join()
+            self.assertFalse(manager.output_bytes)
+            manager.owner_file.close()
+
+    def test_recovery_accepts_legacy_queue_but_not_corrupt_timing_metadata(self):
+        with tempfile.TemporaryDirectory() as root:
+            calls = []
+            def process(payload, job_id, directory):
+                calls.append(job_id)
+                (directory / 'clean.mp4').write_bytes(b'clean')
+                return {'download_url': f'/download/{job_id}/clean.mp4'}
+
+            manager = AsyncJobs(root, process, lambda _: None, threading.RLock())
+            for job, extra in [('legacy', {}), ('bad', {'queued_at': 'broken'}),
+                               ('malformed', {'timings_seconds': {'ocr': -1}})]:
+                directory = manager.jobs / job
+                directory.mkdir()
+                state = {'job_id': job, 'status': 'queued', 'fingerprint': 'abc', 'payload': {}, **extra}
+                (directory / STATE_NAME).write_text(json.dumps(state))
+            manager.recover()
+            manager.queue.join()
+            self.assertEqual(calls, ['legacy'])
+            self.assertEqual(manager.public('legacy')['timings_seconds']['queue'], 0)
+            for job in ('bad', 'malformed'):
+                self.assertEqual(manager.public(job)['error']['code'], 'JOB_STATE_UNREADABLE')
             manager.owner_file.close()
 
 

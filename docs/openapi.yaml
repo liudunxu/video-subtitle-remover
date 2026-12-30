@@ -4,16 +4,21 @@ info:
   version: vsr-removal-v1
   description: |
     本契约列出常用参数。高级参数、兼容限制与示例见仓库 docs/api.md。
-    POST 需提供正确的 Content-Length。JSON 请求体使用 UTF-8，最大 1 MiB。
-    multipart 的 video 是文件，payload 是包含 JSON 对象的文本字段。
+    传输视频或参数需提供正确的 Content-Length。JSON 请求体使用 UTF-8，最大 1 MiB。
+    multipart 的 video 是单个文件，payload 是包含 JSON 对象的文本字段，文本字段合计最多 1 MiB。
+    若配置 VSR_API_KEY，除健康检查外均需提供 Bearer 凭据。
     ok 只表示 HTTP 请求是否成功。异步任务请按 done 停止轮询，按 status 判断结果。
 servers:
   - url: http://127.0.0.1:6006
+security:
+  - bearerAuth: []
+  - {}
 
 paths:
   /health:
     get:
       operationId: getHealth
+      security: []
       summary: 检查服务是否就绪
       parameters:
         - {$ref: '#/components/parameters/RequestId'}
@@ -39,6 +44,7 @@ paths:
       parameters:
         - {$ref: '#/components/parameters/RequestId'}
       responses:
+        '401': {$ref: '#/components/responses/Error', description: 服务需要有效 Bearer 凭据}
         '200':
           description: 当前服务能力
           headers:
@@ -67,6 +73,10 @@ paths:
                         type: object
                         properties:
                           async_jobs: {type: boolean}
+                          job_cancellation: {type: boolean}
+                          range_downloads: {type: boolean}
+                          local_video_paths: {type: boolean}
+                          remote_video_urls: {type: boolean}
                           mask_strategies: {type: array, items: {type: string}}
                           glyph_modes: {type: array, items: {type: string}}
                           glyph_profile: {type: string}
@@ -79,6 +89,7 @@ paths:
       parameters:
         - {$ref: '#/components/parameters/RequestId'}
       responses:
+        '401': {$ref: '#/components/responses/Error', description: 服务需要有效 Bearer 凭据}
         '200':
           description: 服务运行状态
           headers:
@@ -125,6 +136,7 @@ paths:
                   contentSchema: {$ref: '#/components/schemas/RemovalPayload'}
                   example: '{"sub_area":[382,469,0,852],"options":{"mode":"sttn","mask_strategy":"glyph"}}'
       responses:
+        '401': {$ref: '#/components/responses/Error', description: 服务需要有效 Bearer 凭据}
         '200':
           description: 处理完成，download_url 为绝对地址
           headers:
@@ -135,10 +147,12 @@ paths:
         '400': {$ref: '#/components/responses/Error'}
         '409': {$ref: '#/components/responses/Error'}
         '411': {$ref: '#/components/responses/Error'}
+        '507': {$ref: '#/components/responses/Error', description: 工作目录磁盘不足}
         '413': {$ref: '#/components/responses/Error'}
         '422': {$ref: '#/components/responses/Error', description: STTN 或 blur_cover 未检测到字幕且未启用兜底}
         '499': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error', description: 视频来源不允许}
         '502': {$ref: '#/components/responses/Error'}
   /api/jobs/remove-subtitle:
     post:
@@ -172,12 +186,14 @@ paths:
                           queue_deadline_at: {type: [number, 'null'], description: 排队截止时间，Unix 秒}
                   example: '{"options":{"mode":"sttn","mask_strategy":"glyph"}}'
       responses:
+        '401': {$ref: '#/components/responses/Error', description: 服务需要有效 Bearer 凭据}
         '202': {$ref: '#/components/responses/Submission', description: 新任务已登记}
         '200': {$ref: '#/components/responses/Submission', description: 重复提交，返回已有任务}
         '400': {$ref: '#/components/responses/Error'}
         '408': {$ref: '#/components/responses/Error', description: 上传超时}
         '409': {$ref: '#/components/responses/Error', description: 工作目录标识不匹配、任务冲突或排队截止时间无效}
         '411': {$ref: '#/components/responses/Error'}
+        '507': {$ref: '#/components/responses/Error', description: 工作目录磁盘不足}
         '413': {$ref: '#/components/responses/Error'}
         '429':
           description: 队列已满，error_code 为 QUEUE_FULL
@@ -197,6 +213,7 @@ paths:
         - {$ref: '#/components/parameters/JobId'}
         - {$ref: '#/components/parameters/JobStoreId'}
       responses:
+        '401': {$ref: '#/components/responses/Error', description: 服务需要有效 Bearer 凭据}
         '200':
           description: 任务存在，处理失败或结果未知时也返回 HTTP 200
           headers:
@@ -208,6 +225,22 @@ paths:
         '400': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error', description: 任务不存在或已过期}
         '409': {$ref: '#/components/responses/Error', description: 工作目录标识不匹配}
+  /api/jobs/{job_id}/cancel:
+    post:
+      operationId: cancelRemovalJob
+      summary: 取消排队或运行中的任务
+      description: 使用原工作目录标识，空请求体。取消完成时 status 为 failed，error.code 为 JOB_CANCELLED。
+      parameters:
+        - {$ref: '#/components/parameters/RequestId'}
+        - {$ref: '#/components/parameters/JobId'}
+        - {name: X-Job-Store-Id, in: header, required: true, schema: {type: string}}
+      responses:
+        '401': {$ref: '#/components/responses/Error', description: 服务需要有效 Bearer 凭据}
+        '200': {$ref: '#/components/responses/Submission', description: 已完成取消}
+        '202': {$ref: '#/components/responses/Submission', description: 正在等待处理线程停止，请继续轮询}
+        '400': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error', description: 工作目录不匹配或任务当前不可取消}
   /api/detect-subtitle-area:
     post:
       operationId: detectSubtitleArea
@@ -234,6 +267,7 @@ paths:
                   contentSchema: {$ref: '#/components/schemas/DetectionPayload'}
                   example: '{"detect_options":{"sample_count":12,"max_center_y_pct":95}}'
       responses:
+        '401': {$ref: '#/components/responses/Error', description: 服务需要有效 Bearer 凭据}
         '200':
           description: 未检测到区域时 area 和 sub_area 为 null，confidence 为 0
           headers:
@@ -244,9 +278,11 @@ paths:
         '400': {$ref: '#/components/responses/Error'}
         '409': {$ref: '#/components/responses/Error'}
         '411': {$ref: '#/components/responses/Error'}
+        '507': {$ref: '#/components/responses/Error', description: 工作目录磁盘不足}
         '413': {$ref: '#/components/responses/Error'}
         '499': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error', description: 视频来源不允许}
         '502': {$ref: '#/components/responses/Error'}
   /api/progress/{job_id}:
     get:
@@ -256,6 +292,7 @@ paths:
         - {$ref: '#/components/parameters/RequestId'}
         - {$ref: '#/components/parameters/JobId'}
       responses:
+        '401': {$ref: '#/components/responses/Error', description: 服务需要有效 Bearer 凭据}
         '200':
           description: 尚未登记或进度已清理时 found 为 false
           headers:
@@ -284,22 +321,48 @@ paths:
           in: path
           required: true
           schema: {type: string, pattern: '^[A-Za-z0-9_-][A-Za-z0-9._-]{0,254}$'}
+        - {name: Range, in: header, schema: {type: string, example: 'bytes=1024-'}}
+        - {name: If-Range, in: header, description: 原始强 ETag，不匹配时返回完整文件, schema: {type: string}}
       responses:
+        '401': {$ref: '#/components/responses/Error', description: 服务需要有效 Bearer 凭据}
         '200':
           description: 原始附件，审计文件不加 API 响应字段
           headers:
             X-Request-ID: {$ref: '#/components/headers/RequestId'}
             Content-Disposition: {schema: {type: string}}
+            ETag: {schema: {type: string}}
+            Accept-Ranges: {schema: {type: string, const: bytes}}
           content:
             video/mp4: {schema: {type: string, format: binary}}
             video/*: {schema: {type: string, format: binary}}
             application/octet-stream: {schema: {type: string, format: binary}}
             application/json: {schema: {type: object}}
+        '206':
+          description: 单段文件数据
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/RequestId'}
+            ETag: {schema: {type: string}}
+            Content-Range: {schema: {type: string}}
+            Accept-Ranges: {schema: {type: string, const: bytes}}
+          content:
+            '*/*': {schema: {type: string, format: binary}}
+        '416':
+          description: 请求范围无效或超出文件长度
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/RequestId'}
+            Content-Range: {schema: {type: string, example: 'bytes */1024'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HttpError'}
         '400': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '409': {$ref: '#/components/responses/Error', description: 工作目录标识不匹配}
 
 components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
   parameters:
     RequestId:
       name: X-Request-ID
@@ -372,7 +435,7 @@ components:
       type: object
       required: [video_url]
       properties:
-        video_url: {type: string, description: HTTP(S) 或 file URL，或服务端可读路径, example: test/test.mp4}
+        video_url: {type: string, description: HTTP(S) 或 file URL，或服务端可读路径。请先检查 features.remote_video_urls 和 features.local_video_paths, example: test/test.mp4}
         filename: {type: string}
     SubArea:
       description: 原始像素坐标 [ymin, ymax, xmin, xmax]，每个最大值须大于对应最小值。
@@ -445,6 +508,14 @@ components:
         masks_sha256: {type: string}
         audit_url: {type: string, format: uri-reference}
         skipped_reason: {type: string, example: no_editable_glyphs}
+    Timings:
+      type: object
+      description: 分项耗时，单位秒。编码含管道写入、等待与封装，可能和推理重叠。
+      properties:
+        queue: {type: number, minimum: 0}
+        ocr: {type: number, minimum: 0}
+        inference: {type: number, minimum: 0}
+        encoding: {type: number, minimum: 0}
     RemovalResult:
       allOf:
         - {$ref: '#/components/schemas/Success'}
@@ -461,6 +532,8 @@ components:
             options: {$ref: '#/components/schemas/RemovalOptions'}
             fallback_triggered: {type: boolean}
             elapsed_seconds: {type: number}
+            expires_at: {type: number, description: 预计过期时间，Unix 秒}
+            timings_seconds: {$ref: '#/components/schemas/Timings'}
             processing: {$ref: '#/components/schemas/Processing'}
     Progress:
       type: object
@@ -481,6 +554,9 @@ components:
             status_url: {type: string, format: uri-reference, example: /api/jobs/episode-0001}
             status: {type: string, enum: [receiving, queued, running, succeeded, failed, unknown]}
             done: {type: boolean, description: succeeded、failed、unknown 时为 true，停止轮询。}
+            cancel_requested: {type: boolean}
+            expires_at: {type: number, description: 预计过期时间，Unix 秒}
+            timings_seconds: {$ref: '#/components/schemas/Timings'}
             download_url: {type: string, format: uri-reference, description: 成功后返回的相对路径}
             fallback_triggered: {type: boolean}
             processing: {$ref: '#/components/schemas/Processing'}
