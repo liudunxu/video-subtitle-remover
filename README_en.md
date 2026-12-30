@@ -109,7 +109,8 @@ The example region fits the 852×480 sample. Adjust it for your footage or omit 
 | Synchronous STTN returns 422 | Check the region before adjusting OCR. See the [decision flow](docs/architecture.md#从选区到掩膜). |
 | Glyph returns the original video | Check `processing.skipped_reason` and the [audit](docs/glyph_pipeline.md#审计与排障). |
 | Verify A/V sync | Edited output uses H.264 CFR and preserves the full first audio track and relative start offset. [Check timing](docs/architecture.md#输出与验收) on variable-frame-rate sources. |
-| Deploy a GPU service | Review the [image and startup flow](docs/vast_ai_gpu_service_runbook_zh.md). The manager’s `stop` command destroys all matching instances. |
+| Use an existing cloud host or GPU pod | See the [native deployment guide](docs/deployment.md) (Chinese) for CPU, CUDA, RunPod, SSH forwarding and Cloudflare Tunnel. |
+| Provision Vast.ai instances | Review the [image and startup flow](docs/vast_ai_gpu_service_runbook_zh.md). The manager’s `stop` command destroys all matching instances. |
 
 ## Development and verification
 

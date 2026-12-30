@@ -109,7 +109,8 @@ curl --fail-with-body -sS "$BASE/api/remove-subtitle" \
 | 同步 STTN 返回 422 | 先检查选区，再调整 OCR。参阅[选区与掩膜决策图](docs/architecture.md#从选区到掩膜) |
 | Glyph 输出和原片相同 | 检查 `processing.skipped_reason` 与[审计记录](docs/glyph_pipeline.md#审计与排障) |
 | 想确认音画同步 | 实际修复输出 H.264 CFR，保留第一条音轨全长和音视频相对起点。按[验收步骤](docs/architecture.md#输出与验收)检查可变帧率素材 |
-| 准备部署 GPU 服务 | 先看[镜像与启动流程](docs/vast_ai_gpu_service_runbook_zh.md)。管理脚本的 `stop` 会销毁全部匹配实例 |
+| 在已有云主机或 GPU 平台上部署 | 参考[无 Docker 部署指南](docs/deployment.md)，包含 CPU、CUDA、RunPod、SSH 转发和 Cloudflare Tunnel |
+| 自动租用 Vast.ai 实例 | 先看[镜像与启动流程](docs/vast_ai_gpu_service_runbook_zh.md)。管理脚本的 `stop` 会销毁全部匹配实例 |
 
 ## 开发和验证
 
