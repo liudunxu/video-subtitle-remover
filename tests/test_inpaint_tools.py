@@ -471,10 +471,21 @@ def test_propainter_pads_small_and_unaligned_bands_without_losing_edges():
 
 
 def test_model_merge_is_lazy_atomic_and_reuses_assembled_weights(tmp_path, monkeypatch):
-    import pytest
+    from hashlib import sha256
+
+    from backend import model_store
     from backend.tools import model_config
 
-    monkeypatch.setattr(model_config, 'BASE_DIR', str(tmp_path))
+    bundled = tmp_path / 'models'
+    sttn = bundled / 'sttn-det'
+    sttn.mkdir(parents=True)
+    (sttn / 'sttn.pth').write_bytes(b'abc')
+    spec = {'size': 3, 'sha256': sha256(b'abc').hexdigest()}
+    monkeypatch.setattr(model_store, '_BUNDLED', bundled)
+    monkeypatch.setattr(model_store, '_MODELS', {
+        'sttn': {'directory': 'sttn-det', 'files': {'sttn.pth': spec}},
+        'lama': {'directory': 'big-lama', 'files': {'big-lama.pt': {**spec, 'parts': {'a': 2, 'b': 1}}}},
+    })
     config = model_config.ModelConfig()
     assert config.STTN_DET_MODEL_PATH.endswith('sttn.pth')
     root = tmp_path / 'models' / 'big-lama'

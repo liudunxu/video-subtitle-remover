@@ -2,7 +2,7 @@
 
 [快速上手](../README.md) · **系统架构** · [HTTP API](api.md) · [Glyph 算法](glyph_pipeline.md) · [GPU 部署](vast_ai_gpu_service_runbook_zh.md)
 
-本地处理一段视频可直接用 CLI。需要自动寻找字幕带、按字形修复或查询任务状态时，使用 HTTP 服务。
+`vsr remove` 在本机直接调用与 HTTP 服务相同的擦除流程，支持自动寻找字幕带和按字形修复。[工作台](web.md) 用异步 API 提交、查询、取消和下载任务。
 
 [入口与调度](#系统架构) · [选区决策](#从选区到掩膜) · [工作目录](#工作目录与恢复) · [验收](#输出与验收) · [源码索引](#源码索引)
 
@@ -14,12 +14,15 @@
 
 | 入口 | 如何调度 | 从哪里拿结果 |
 |---|---|---|
+| `vsr remove` | 本地进程调用 `_process_removal`，共用 API 预设和参数校验 | 临时目录完成处理后发布到输出路径，拒绝覆盖 |
 | `vsr-cli` | 本地进程调用 `SubtitleRemover`，默认 `sttn-auto` | `-o` 指定的文件或源文件旁的输出 |
 | [同步擦除](api.md#同步擦除) | 请求线程等待处理锁，直至处理完成才返回 | POST 响应中的绝对 `download_url` |
 | [异步擦除](api.md#异步擦除) | 先校验请求参数并持久化，再由单个工作线程取任务 | 按 `Location` 和 `Retry-After` 查询到 `done=true`，仅 `succeeded` 时拼接服务地址与相对 `download_url` |
 | [独立检测](api.md#区域检测) | 请求线程在处理锁内检测，不执行修复 | 响应中的 `sub_area`，未找到时为 `null` |
 
 **并发边界**　HTTP 服务可以并发接收上传、查询状态和下载。同步请求的自动定位与擦除分别获取 `PROCESS_LOCK`，异步工作线程获得同一把可重入锁后才将任务从 `queued` 置为 `running`。同一进程的模型处理串行执行。同步请求不进入持久队列，两类请求之间没有统一的先到先执行承诺。
+
+**预览**　`preview=true` 时，先按原视频尺寸校验手动选区，再对长片最多定位 9 个候选画面，拼成约 3 秒的静音对照视频。自动定位和擦除只处理这个短片。异步任务在成功后同时发布对照片和结果，原上传文件不在下载列表中。全片任务独立运行。
 
 ## 从选区到掩膜
 
@@ -131,6 +134,8 @@ python scripts/benchmark_removal.py --mode sttn --device auto
 
 | 关注点 | 主要入口 |
 |---|---|
+| 统一命令与环境管理 | [cli.py](../backend/cli.py)、[setup_runtime.py](../backend/setup_runtime.py)、[模型管理](../backend/model_store.py) |
+| 浏览器和预览 | [工作台](../backend/web/)、[片段抽样](../backend/preview.py) |
 | 请求、参数与结果 | [api.py](../api.py) 中的 `RemoverAPIHandler`、`_process_removal`、`_removal_result` |
 | 队列、幂等与恢复 | [async_jobs.py](../async_jobs.py) 中的 `AsyncJobs` |
 | 取消与计时 | [job_control.py](../backend/job_control.py) 中的 `job_scope`、`check_cancelled` 和 `measure` |

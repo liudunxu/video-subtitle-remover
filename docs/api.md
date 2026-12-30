@@ -42,9 +42,35 @@ curl -fsS "$(jq -er '.download_url' result.json)" -o cleaned.mp4
 - `detection` 是独立区域检测的请求默认值。显式传入采样数等参数会影响自动调整，实际生效值见检测响应的 `detect_options`。
 - `poll_interval_seconds` 是建议轮询间隔，优先按每次响应的 `Retry-After` 等待。
 
+## 预设与预览
+
+同步和异步擦除共用以下两个可选顶层字段。用 `GET /api/capabilities` 查看 `presets` 的实际参数和 `features.preview`。请求里的 `options` 可以覆盖预设，兼容的同名顶层选项优先级最高。
+
+| `preset` | 预设覆盖的选项 | 适用情况 |
+|---|---|---|
+| `balanced`（默认） | 无 | 常规字幕，使用原有默认值 |
+| `fast` | `ocr_preset=fast` | 清晰字幕，缩小检测输入。小字可能漏检，OCR 权重仍由服务端选择 |
+| `fine` | `mask_strategy=glyph`、`ocr_sample_step=1` | 白字深描边，逐帧检测。沿用 [Glyph 限制](glyph_pipeline.md)，增加计算量 |
+
+`preview` 只接受 JSON 布尔值，默认 `false`。下面的同步示例同时保存处理前后的静音片段。
+
+```bash
+BASE=http://127.0.0.1:6006
+curl --fail-with-body -sS "$BASE/api/remove-subtitle" -F 'video=@input.mp4' \
+  -F 'payload={"preset":"balanced","preview":true}' -o preview.json &&
+curl -fsS "$(jq -er '.preview.source_url' preview.json)" -o before.mp4 &&
+curl -fsS "$(jq -er '.download_url' preview.json)" -o after.mp4
+```
+
+预览仍需完整上传。服务将长片分成前、中、后三段，在选区或默认下半幅内优先挑选有亮色边缘的画面，各取约 1 秒。3 秒以内的视频取整段。FFmpeg 生成单独的静音对照片，再按所选模式擦除。成功响应中的 `preview.segments` 按播放顺序列出各段在原视频中的 `start` 和 `duration`，单位为秒，实际边界按帧对齐。异步结果中的两个视频地址均为相对路径。预览和成片共用鉴权、保留时间及下载规则。
+
+抽样可能漏掉字幕，片段拼接也会改变时序上下文。处理全片时请重新提交原视频，省略 `preview`，异步请求使用新的任务 ID。全片沿用[音视频输出规则](#输出与错误)。
+
 ## 鉴权与视频来源
 
-服务端启动前可设置 `VSR_API_KEY`。启用后，只有 `GET /health` 和 `GET /api/health` 允许匿名请求。其他请求包括查询、取消、视频和审计下载，都需要 `Authorization: Bearer <密钥>`。凭据缺失或无效时返回 HTTP 401。该密钥由整个服务共享，持有者可以操作其他任务。对外部署请使用 HTTPS 并限制来源。
+服务端启动前可设置 `VSR_API_KEY`。启用后，健康检查和[工作台](web.md)的静态资源仍然公开。API 客户端在查询、提交、取消和下载时都应传 `Authorization: Bearer <密钥>`，凭据缺失或无效时返回 HTTP 401。该密钥由整个服务共享，持有者可以操作其他任务。对外部署请使用 HTTPS 并限制来源。
+
+工作台使用内部路由 `POST /ui/jobs/{job_id}/authorize` 为浏览器播放器申请下载权限。请求体为空，必须携带原 `X-Job-Store-Id`，启用鉴权时还必须传 Bearer 密钥。仅已成功的异步任务可用。启用鉴权的服务签发限该任务下载路径、最长一小时的 HttpOnly、SameSite=Strict Cookie。经 HTTPS 代理时应传入 `X-Forwarded-Proto: https` 以设置 Secure。Cookie 只能访问该次任务已发布的文件，不能用于其他 API。程序接入直接使用 Bearer 即可。
 
 | 服务端设置 | multipart 上传 | 服务端路径或 `file://` | HTTP(S) 视频 URL |
 |---|---|---|---|
@@ -296,6 +322,8 @@ curl --fail-with-body -sS http://127.0.0.1:6006/api/remove-subtitle \
 |---|---|---|
 | `video_url` | string | JSON 请求的视频来源。multipart 上传时省略 |
 | `sub_area` | array/null | 可选字幕选区 |
+| `preset` | string | `fast`、`balanced`（默认）或 `fine` |
+| `preview` | boolean | 默认 `false`，设为 `true` 则只处理静音预览 |
 | `options` | object | 擦除、OCR 和后处理参数 |
 | `detect_options` | object | 自动区域检测参数，与 `options` 同级 |
 | `progress_job_id` | string | JSON 请求的旧式任务 ID 字段。推荐统一使用 `X-Job-Id` |
@@ -309,7 +337,9 @@ curl --fail-with-body -sS http://127.0.0.1:6006/api/progress/sync-0001
 curl --fail --location "$(jq -er '.download_url' result.json)" -o output.mp4
 ```
 
-进度示例使用第一种请求的 ID。进度包含 `found`、`phase`、`percent` 和 `stage`。上传、区域检测或排队早期可能尚未登记进度，`found=false` 不等于失败，最终以 POST 响应为准。
+进度示例使用第一种请求的 ID。进度包含 `found`、`phase`、`percent` 和 `stage`。`stage=sampling` 表示正在抽取预览，`stage=area_detection` 表示正在自动定位。这两个阶段暂无完成比例。上传或排队早期可能尚未登记进度，`found=false` 不等于失败，最终以 POST 响应为准。
+
+下载响应默认在 `Content-Disposition` 中提供服务端文件名。工作台在下载路径后加 `?download=1` 省略该文件名，由浏览器按本地原片名保存。此参数不改变鉴权、可下载文件范围或 Range 行为。
 
 下面是一次手动选区请求的响应节选。
 
@@ -335,7 +365,7 @@ curl --fail --location "$(jq -er '.download_url' result.json)" -o output.mp4
 
 ## 擦除 options
 
-以下均为 API 默认值。CLI/模型层默认值可能不同。参数可放在 `options`，已列入白名单的字段也可放在请求顶层，顶层值优先。
+以下为 API 和 `vsr remove` 的默认值。传统 `vsr-cli` 和模型层默认值可能不同。参数可放在 `options`，已列入白名单的字段也可放在请求顶层，顶层值优先。
 
 ### 模式、选区与 OCR
 
@@ -517,7 +547,7 @@ curl --fail-with-body -sS http://127.0.0.1:6006/api/detect-subtitle-area \
 | `HOST` / `PORT` | `127.0.0.1` / `6006` | API 监听地址。容器内必须使用 `0.0.0.0` |
 | `VSR_API_KEY` | 空 | 服务端和客户端共享的 Bearer 密钥，空值关闭鉴权 |
 | `VSR_API_INPUT_ROOT` | 空 | 允许读取的服务端目录。设置目录或密钥均会禁用 HTTP(S) 视频来源 |
-| `VSR_API_WORK_DIR` | 系统临时目录下 `video_subtitle_remover_api` | 任务和异步状态工作目录 |
+| `VSR_API_WORK_DIR` | `vsr serve` 使用 `$XDG_STATE_HOME/vsr` 或 `~/.local/state/vsr`，`vsr-api` 和 `api.py` 使用系统临时目录下 `video_subtitle_remover_api` | 任务和异步状态工作目录。切换入口要复用原任务时显式指定同一目录，先停止旧服务 |
 | `VSR_API_MAX_UPLOAD_MB` / `VSR_API_MAX_DOWNLOAD_MB` | `2048` / `2048` | 上传和远程下载大小上限 |
 | `VSR_API_DOWNLOAD_TIMEOUT` | `300` | 远程视频下载超时秒数 |
 | `VSR_API_JOB_TTL_SECONDS` | `21600` | 非活跃 job 目录保留时长 |

@@ -534,7 +534,7 @@ def _verify_instance(key: str, instance_id: int, args: argparse.Namespace) -> No
     print(f"Public URL: {url}")
 
 
-def cmd_start(key: str, args: argparse.Namespace) -> int:
+def cmd_start(key: str, args: argparse.Namespace, *, service_api_key: Optional[str] = None) -> int:
     try:
         require_project_label(args.label)
     except ValueError as e:
@@ -610,7 +610,7 @@ def cmd_start(key: str, args: argparse.Namespace) -> int:
                 image,
                 label=args.label,
                 disk=args.disk,
-                env=REQUIRED_ENV,
+                env={**REQUIRED_ENV, "VSR_API_KEY": service_api_key} if service_api_key else REQUIRED_ENV,
             )
         except requests.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else None
@@ -648,7 +648,7 @@ def cmd_health(key: str, args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: List[str] = None) -> int:
+def main(argv: List[str] = None, *, service_api_key: Optional[str] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Manage Vast.ai instances for video-subtitle-remover API."
     )
@@ -711,6 +711,8 @@ def main(argv: List[str] = None) -> int:
         "logs": cmd_logs,
         "health": cmd_health,
     }
+    if args.command == "start" and service_api_key:
+        return cmd_start(key, args, service_api_key=service_api_key)
     return commands[args.command](key, args)
 
 

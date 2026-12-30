@@ -87,6 +87,7 @@ Documentation = "https://github.com/liudunxu/video-subtitle-remover/blob/main/do
 Upstream = "https://github.com/YaoFANGUK/video-subtitle-remover"
 
 [project.scripts]
+vsr = "backend.cli:main"
 vsr-cli = "backend.main:main"
 vsr-api = "api:main"
 
@@ -95,13 +96,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["backend"]
-# Platform binaries stay in the checkout. Wheels use system ffmpeg + ffprobe.
-exclude = ["/backend/ffmpeg/"]
-
-[tool.hatch.build.targets.wheel.force-include]
-"api.py" = "api.py"
-"async_jobs.py" = "async_jobs.py"
+only-include = ["backend", "api.py", "async_jobs.py"]
+# Wheels use system FFmpeg and fetch verified weights on demand.
+exclude = ["/backend/ffmpeg/", "/backend/models/"]
 
 [tool.uv]
 # Match the CUDA 12.6 runtime pinned in docker/Dockerfile.gpu.

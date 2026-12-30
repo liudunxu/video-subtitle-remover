@@ -1,0 +1,104 @@
+{
+  "revision": "5c8eae4c361307f6f10648ad4f3f0dafb086c625",
+  "models": {
+    "ocr": {
+      "directory": "V5/ch_det",
+      "files": {
+        "config.json": {
+          "size": 2871,
+          "sha256": "436bf19010fe3879477e8599a870a0ec8ccd14ca39056805ec4ed20ab318ec04"
+        },
+        "inference.json": {
+          "size": 402480,
+          "sha256": "af5876933d8806a1b50d895867e0781e135cd92ff37381992828fc8d1b842d28"
+        },
+        "inference.yml": {
+          "size": 903,
+          "sha256": "28fb721efc3634fc8aa677e474b9602cb815a91cf569ef357a7a553d7b3ce685"
+        },
+        "inference.pdiparams": {
+          "size": 87932887,
+          "sha256": "183146fe9d9910352f68482f623bcbbb9fa7b9e8fa1463b9ad288cef00524d2d"
+        }
+      }
+    },
+    "ocr-fast": {
+      "directory": "V5/ch_det_fast",
+      "files": {
+        "config.json": {
+          "size": 2871,
+          "sha256": "7ac1c33f377ba58561f4b89d3180b6add2b7c5c60a4edac90fa4e0ceccdc6665"
+        },
+        "inference.json": {
+          "size": 229777,
+          "sha256": "05feef1acb00aa4cd7362b15f7f501fc4f99d7b1fa73c1c871e0c7b1504b0f5c"
+        },
+        "inference.yml": {
+          "size": 903,
+          "sha256": "98069072e1b6b37d727fd9d9f11725faa46d6ea0de012f2ed26caea011c37699"
+        },
+        "inference.pdiparams": {
+          "size": 4692937,
+          "sha256": "afa1820cb16c1fd0dad589d0f8b389139061c1ef6d68019685fd07be997dda5b"
+        }
+      }
+    },
+    "sttn": {
+      "directory": "sttn-det",
+      "files": {
+        "sttn.pth": {
+          "size": 66252587,
+          "sha256": "25b0c2c30042d82efd1893bd42ec726764262d94115393a1718f8d65d2a7817b"
+        }
+      }
+    },
+    "sttn-auto": {
+      "directory": "sttn-auto",
+      "files": {
+        "infer_model.pth": {
+          "size": 66271967,
+          "sha256": "c8408c9dd1300bd7000ea3a81b8236db89d9c0f185837781e38283c1e464675b"
+        }
+      }
+    },
+    "lama": {
+      "directory": "big-lama",
+      "files": {
+        "big-lama.pt": {
+          "size": 205803670,
+          "sha256": "7ba7aa7ac37a4d41fdbbeba3a2af7ead18058552997e3a3cd1a3b2210c9e6b4c",
+          "parts": {
+            "big-lama_1.pt": 50000000,
+            "big-lama_2.pt": 50000000,
+            "big-lama_3.pt": 50000000,
+            "big-lama_4.pt": 50000000,
+            "big-lama_5.pt": 5803670
+          }
+        }
+      }
+    },
+    "propainter": {
+      "directory": "propainter",
+      "files": {
+        "ProPainter.pth": {
+          "size": 157780510,
+          "sha256": "12c070c4b48f374c91d8a2a17851140b85c159621080989f9e191bbc18bd6591",
+          "parts": {
+            "ProPainter_1.pth": 50000000,
+            "ProPainter_2.pth": 50000000,
+            "ProPainter_3.pth": 50000000,
+            "ProPainter_4.pth": 7780510
+          }
+        },
+        "raft-things.pth": {
+          "size": 21108000,
+          "sha256": "fcfa4125d6418f4de95d84aec20a3c5f4e205101715a79f193243c186ac9a7e1"
+        },
+        "recurrent_flow_completion.pth": {
+          "size": 20348681,
+          "sha256": "22939a1a7900da878dbe1ccd011d646b1bfb30b8290039d8ff0e0c2fefbfd283"
+        }
+      }
+    }
+  }
+}

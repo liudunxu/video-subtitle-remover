@@ -61,6 +61,10 @@ paths:
                       job_store_id: {type: string}
                       modes: {type: array, items: {type: string}}
                       ocr_presets: {type: array, items: {type: string}}
+                      presets:
+                        type: object
+                        description: 各档预设覆盖的擦除选项。调用方显式传入的值优先。
+                        additionalProperties: {$ref: '#/components/schemas/RemovalOptions'}
                       defaults:
                         type: object
                         description: 常用请求默认值。保留自动调节时请省略参数，避免整体回填。
@@ -75,6 +79,7 @@ paths:
                           async_jobs: {type: boolean}
                           job_cancellation: {type: boolean}
                           range_downloads: {type: boolean}
+                          preview: {type: boolean}
                           local_video_paths: {type: boolean}
                           remote_video_urls: {type: boolean}
                           mask_strategies: {type: array, items: {type: string}}
@@ -470,6 +475,8 @@ components:
         - {$ref: '#/components/schemas/DetectionPayload'}
         - type: object
           properties:
+            preset: {type: string, enum: [fast, balanced, fine], default: balanced}
+            preview: {type: boolean, default: false, description: 仅处理最长约 3 秒的静音对照片段}
             options: {$ref: '#/components/schemas/RemovalOptions'}
     RemovalOptions:
       type: object
@@ -491,6 +498,22 @@ components:
         post_lama_refine: {type: boolean, default: false}
         auto_residual_cleanup: {type: boolean, default: false}
         post_verify_blur: {type: boolean, default: false}
+    Preview:
+      type: object
+      description: 仅预览任务成功时提供。source_url 指向静音对照片段，时间以原视频的秒数表示。
+      required: [source_url, segments]
+      properties:
+        source_url: {type: string, format: uri-reference}
+        segments:
+          type: array
+          minItems: 1
+          maxItems: 3
+          items:
+            type: object
+            required: [start, duration]
+            properties:
+              start: {type: number, minimum: 0}
+              duration: {type: number, exclusiveMinimum: 0, maximum: 3}
     Processing:
       type: object
       description: Glyph 审计摘要。同步 audit_url 为绝对地址，异步为相对路径。
@@ -535,6 +558,7 @@ components:
             expires_at: {type: number, description: 预计过期时间，Unix 秒}
             timings_seconds: {$ref: '#/components/schemas/Timings'}
             processing: {$ref: '#/components/schemas/Processing'}
+            preview: {$ref: '#/components/schemas/Preview'}
     Progress:
       type: object
       required: [job_id, phase, percent, stage]
@@ -560,6 +584,7 @@ components:
             download_url: {type: string, format: uri-reference, description: 成功后返回的相对路径}
             fallback_triggered: {type: boolean}
             processing: {$ref: '#/components/schemas/Processing'}
+            preview: {$ref: '#/components/schemas/Preview'}
             error:
               type: object
               required: [code]

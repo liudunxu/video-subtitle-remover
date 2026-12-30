@@ -2,9 +2,23 @@
 
 # Video Subtitle Remover
 
-定位并擦除烧录在视频画面里的**硬字幕**。用 [CLI](#命令行) 处理本地文件，或用 [HTTP 服务](#http-api) 自动定位字幕带、按字形修复和提交异步任务。可单独关闭的软字幕轨直接用封装工具移除即可。
+定位并擦除烧录在画面里的**硬字幕**。用浏览器拖入视频，先看短片对比，再处理全片。也可以用命令行和 [HTTP API](docs/api.md) 批量处理。可关闭的软字幕轨直接用封装工具移除即可。
 
-[安装](#安装) · [系统架构与流程图](docs/architecture.md) · [API 参考](docs/api.md) · [Glyph 算法](docs/glyph_pipeline.md) · [Vast.ai 运维](docs/vast_ai_gpu_service_runbook_zh.md) · [开发约定](AGENTS.md)
+[工作台](docs/web.md) · [安装](#安装) · [模型与离线运行](docs/models.md) · [云端部署](docs/deployment.md) · [系统架构](docs/architecture.md) · [API 参考](docs/api.md) · [Glyph 算法](docs/glyph_pipeline.md) · [开发约定](AGENTS.md)
+
+## 快速开始
+
+已有源码和 [uv](https://docs.astral.sh/uv/getting-started/installation/)、Git、支持 libx264 的 FFmpeg 和 ffprobe 时，在仓库根目录执行以下命令。支持 Linux x86_64 和 Apple Silicon。首次下载可选[轻量安装](docs/deployment.md#首次安装)，跳过模型和样片。
+
+```bash
+bash install.sh
+source .venv/bin/activate
+vsr serve
+```
+
+打开 [http://127.0.0.1:6006/ui/](http://127.0.0.1:6006/ui/)，拖入视频，保持「均衡」和「自动定位」即可。预览只处理约 3 秒，仍会上传完整文件。处理全片会重新上传。
+
+也可以直接运行 `vsr remove input.mp4`。安装脚本按硬件选择依赖并运行自检。随时用 `vsr doctor` 排查环境问题，`vsr models list --verify` 校验模型，`vsr update` 更新脚本安装的 Git 仓库。
 
 [![Glyph 流程示意，从带字幕的原帧、OCR 检测框到字形掩膜和修复画面](docs/diagrams/removal.svg)](docs/glyph_pipeline.md)
 
@@ -12,7 +26,7 @@
 
 ## 先选处理方式
 
-- **常规字幕**　API 用默认 `mode=sttn`，CLI 选 `sttn-det`。OCR 定位后修复外扩的矩形
+- **常规字幕**　API 用默认 `mode=sttn`，`vsr remove` 可直接用默认设置。OCR 定位后修复外扩的矩形
 - **已知字幕带**　传 `sub_area` 和 `ocr_preset=fast`，跳过区域搜索并缩小 OCR 输入。小字漏检时改回 `default`
 - **白字深描边**　用 `mode=sttn` 和 `mask_strategy=glyph` 减少背景改动，需要额外扫描和临时磁盘
 - **快速换字**　设 `ocr_sample_step=1` 逐帧检测，增加 OCR 开销
@@ -24,7 +38,7 @@
 
 已有可用的云端服务时，直接用 [Python 客户端](#python-客户端)上传视频。本机只需 Python 3.11 或 3.12 和客户端脚本。
 
-使用 [uv](https://docs.astral.sh/uv/getting-started/installation/) 和 Python 3.11 或 3.12。请安装带 `libx264` 的新版 [FFmpeg](https://ffmpeg.org/download.html)，确保 `ffmpeg` 和 `ffprobe` 都在 PATH。程序优先使用这对系统工具，源码仓库附带部分平台的备用二进制文件。首次使用 LaMa 或 ProPainter 时会在对应模型目录内合并权重分片，需要写权限。
+使用 [uv](https://docs.astral.sh/uv/getting-started/installation/) 和 Python 3.11 或 3.12。请安装带 `libx264` 的新版 [FFmpeg](https://ffmpeg.org/download.html)，确保 `ffmpeg` 和 `ffprobe` 都在 PATH。程序优先使用这对系统工具，源码仓库附带部分平台的备用二进制文件。首次使用 LaMa 或 ProPainter 时会合并权重分片。只读源码目录可使用[模型缓存](docs/models.md)。
 
 ```bash
 git clone --depth 1 https://github.com/liudunxu/video-subtitle-remover.git
@@ -53,12 +67,24 @@ ffmpeg -n -ss 0.8 -i test/test.mp4 -t 0.48 -c:v libx264 -preset fast -crf 16 -c:
 
 ## 命令行
 
+以下命令使用安装脚本创建的环境。自动定位和擦除与 API 共用同一条流程。坐标顺序为上、下、左、右，单位为原视频像素。
+
+```bash
+vsr remove input.mp4 --preview
+vsr remove input.mp4
+vsr remove input.mp4 --preset fine --area 900 1050 0 1920 -o clean.mp4
+```
+
+预览默认写到源文件旁的 `<文件名>_preview.mp4`，全片写到 `<文件名>_no_sub.mp4`。已有同名文件时退出，另用 `-o` 指定新路径。模式可选 `fast`、`balanced`（默认）、`fine`，详见[预设与预览](docs/api.md#预设与预览)。
+
+### 传统命令行
+
 ```bash
 uv run --no-sync vsr-cli -i test/test.mp4 -o output.mp4 --inpaint-mode sttn-det
 uv run --no-sync vsr-cli --help
 ```
 
-可重复传 `-c YMIN YMAX XMIN XMAX` 选择多个区域，例如在 1920×1080 视频上用 `-c 900 1050 100 1820`。省略 `-o` 时视频输出到源文件旁的 `<文件名>_no_sub.mp4`。**CLI 默认 `sttn-auto` 跳过检测，未选区域时整帧参与处理**。使用 Glyph 请走 HTTP API。
+可重复传 `-c YMIN YMAX XMIN XMAX` 选择多个区域，例如在 1920×1080 视频上用 `-c 900 1050 100 1820`。省略 `-o` 时视频输出到源文件旁的 `<文件名>_no_sub.mp4`。**`vsr-cli` 默认 `sttn-auto` 跳过检测，未选区域时整帧参与处理**。使用 Glyph 可选 `vsr remove --preset fine` 或 HTTP API。
 
 ## HTTP API
 
@@ -68,7 +94,7 @@ HTTP 队列依赖 POSIX 文件锁。在本机启动服务时，建议只监听�
 uv run --no-sync vsr-api --host 127.0.0.1 --port 6006
 ```
 
-**对外部署前**，请启用 HTTPS、限制访问来源和上传大小，并在服务端设置环境变量 `VSR_API_KEY`。默认无认证，服务可读取本地文件和远程 URL。设置密钥后，健康检查仍公开，其他请求需要 Bearer 凭据，视频默认只接受上传。若需读取服务端文件，将 `VSR_API_INPUT_ROOT` 指向专用输入目录。设置该目录也会禁用远程 URL。详见 [API 环境变量](docs/api.md#环境变量)。
+**对外部署前**，请启用 HTTPS、限制访问来源和上传大小，并在服务端设置环境变量 `VSR_API_KEY`。默认无认证，服务可读取本地文件和远程 URL。设置密钥后，健康检查和工作台静态页面仍公开。API 客户端使用 Bearer 凭据，视频默认只接受上传。若需读取服务端文件，将 `VSR_API_INPUT_ROOT` 指向专用输入目录。设置该目录也会禁用远程 URL。详见 [API 环境变量](docs/api.md#环境变量)。
 
 ### Python 客户端
 

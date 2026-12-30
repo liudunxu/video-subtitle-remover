@@ -32,6 +32,7 @@ from backend.job_control import JobCancelled, check_cancelled, job_scope, measur
 # Mitigate Paddle CUDNN non-deterministic failures on repeated runs
 os.environ.setdefault("FLAGS_cudnn_deterministic", "1")
 os.environ.setdefault("FLAGS_cudnn_exhaustive_search", "0")
+os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
 WORK_DIR = Path(
     os.environ.get(
@@ -346,13 +347,23 @@ def _normalize_ocr_preset_name(value):
     return preset
 
 
+REMOVAL_PRESETS = {
+    "fast": {"ocr_preset": "fast"},
+    "balanced": {},
+    "fine": {"mask_strategy": "glyph", "ocr_sample_step": 1},
+}
+
+
 def _normalize_options(payload):
+    preset = payload.get("preset", "balanced")
+    if not isinstance(preset, str) or preset not in REMOVAL_PRESETS:
+        raise RequestError(HTTPStatus.BAD_REQUEST, "preset must be fast, balanced or fine")
     raw_options = payload.get("options")
     if not isinstance(raw_options, dict):
         raw_options = payload.get("remover_options")
     if not isinstance(raw_options, dict):
         raw_options = {}
-    merged = {**raw_options, **{key: payload[key] for key in payload.keys() if key in {
+    merged = {**REMOVAL_PRESETS[preset], **raw_options, **{key: payload[key] for key in payload if key in {
         "mode",
         "inpaint_mode",
         "mask_strategy",
@@ -3302,6 +3313,8 @@ def _runtime_version():
 
 
 def _removal_parameters(payload):
+    if not isinstance(payload.get("preview", False), bool):
+        raise RequestError(HTTPStatus.BAD_REQUEST, "preview must be a boolean")
     area = _normalize_area(payload)
     options = _normalize_options(payload)
     refine_area = _normalize_refine_area(payload) if options.get("post_lama_refine") else None
@@ -3358,6 +3371,13 @@ def _process_removal(payload, job_id, job_dir, started_at, request_id, make_down
                 f"sub_area {list(area)} used as-is (no margin/clamp applied)"
             )
 
+    if payload.get("preview"):
+        from backend.preview import make_preview
+
+        with _processing_lock(), measure("encoding"):
+            _set_job_progress(job_id, "preview", 0, "sampling")
+            source_path, segments = make_preview(source_path, area)
+
     # 未传 sub_area 时先自动识别字幕区域（默认开启）：
     # 复用 /api/detect-subtitle-area 的检测逻辑把擦除范围收窄到真实
     # 字幕带；识别失败或为空时退回全帧处理。
@@ -3379,6 +3399,7 @@ def _process_removal(payload, job_id, job_dir, started_at, request_id, make_down
             if not detect_options.get("_sample_count_explicit"):
                 detect_options["sample_count"] = 48
             with _processing_lock():
+                _set_job_progress(job_id, "ocr", 0, "area_detection")
                 area_detect = _run_subtitle_area_detection(source_path, None, detect_options, for_removal=True)
             if area_detect.get("sub_area"):
                 area = tuple(int(v) for v in area_detect["sub_area"])
@@ -3454,9 +3475,13 @@ def _process_removal(payload, job_id, job_dir, started_at, request_id, make_down
             progress_callback=_job_progress,
         )
     try:
-        return _removal_result(output_path, fallback_triggered, job_id, request_id,
-                               area, auto_detected_area, refine_area, options,
-                               started_at, make_download_url)
+        result = _removal_result(output_path, fallback_triggered, job_id, request_id,
+                                 area, auto_detected_area, refine_area, options,
+                                 started_at, make_download_url)
+        if payload.get("preview"):
+            result["preview"] = {"source_url": make_download_url(job_id, source_path.name),
+                                 "segments": segments}
+        return result
     except Exception as exc:
         # GPU processing returned; even an incomplete result may already exist.
         raise ResultUncertain("subtitle output could not be finalized") from exc
@@ -3539,8 +3564,70 @@ def _download_range(value, size):
     return (start, stop) if start < stop else None
 
 
+_UI_ASSETS = {"/ui/": "index.html", "/ui/index.html": "index.html",
+              "/ui/app.js": "app.js", "/ui/style.css": "style.css"}
+
+
+def _media_signature(store_id, state, expires):
+    # A recycled job ID must never renew an old browser's access.
+    message = f"vsr-media:{store_id}:{state['job_id']}:{state.get('updated_at')}:{expires}"
+    return hmac.digest(API_KEY.encode(), message.encode(), "sha256").hex()
+
+
+def _valid_media_cookie(cookie, store_id, state):
+    match = re.search(r"(?:^|;\s*)vsr_media=(\d{1,12})\.([a-f0-9]{64})(?:;|$)", cookie)
+    return bool(match and int(match[1]) > time.time() and state and state["status"] == "succeeded"
+                and hmac.compare_digest(match[2], _media_signature(store_id, state, match[1])))
+
+
 class RemoverAPIHandler(BaseHTTPRequestHandler):
     server_version = "VideoSubtitleRemoverAPI/1.1"
+
+    def _ui_asset(self, path):
+        if path in ("/ui", "/favicon.ico"):
+            self.send_response(302 if path == "/ui" else 204)
+            if path == "/ui":
+                self.send_header("Location", "/ui/")
+            self.end_headers()
+            return
+        name = _UI_ASSETS[path]
+        body = (Path(__file__).parent / "backend" / "web" / name).read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", mimetypes.guess_type(name)[0] + "; charset=utf-8")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'self'; style-src 'self'; media-src 'self' blob:; "
+                         "img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; "
+                         "form-action 'none'")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _authorize_media(self, job_id):
+        # Native <video> and download links cannot set Authorization on Range requests.
+        self.close_connection = True
+        if (not JOB_ID.fullmatch(job_id) or not self.headers.get("X-Job-Store-Id")
+                or self.headers.get("Content-Length", "0") != "0" or self.headers.get("Transfer-Encoding")):
+            self._send_json(400, {"error": "Valid job_id, X-Job-Store-Id and empty body required"})
+            return
+        manager = _async_manager()
+        if not self._matches_job_store(manager):
+            return
+        with manager.lock:
+            state = manager._read(job_id)
+        if not state or state["status"] != "succeeded":
+            self._send_json(404, {"error": "No published result"})
+            return
+        headers = {}
+        if API_KEY:
+            expires = int(time.time()) + 3600
+            signature = _media_signature(manager.store_id, state, expires)
+            secure = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip() == "https"
+            headers["Set-Cookie"] = (f"vsr_media={expires}.{signature}; Path=/download/{job_id}/; "
+                                     "HttpOnly; SameSite=Strict; Max-Age=3600" + ("; Secure" if secure else ""))
+        self._send_json(200, {}, extra_headers=headers)
 
     def _authorized(self):
         if not API_KEY:
@@ -3635,6 +3722,13 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._request_id = self.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
         parsed = urlparse(self.path)
+        if parsed.path in _UI_ASSETS or parsed.path in ("/ui", "/favicon.ico"):
+            self._ui_asset(parsed.path)
+            return
+        if (API_KEY and parsed.path.startswith("/download/") and self.headers.get("Cookie")
+                and not self.headers.get("Authorization")):
+            self._handle_download(parsed.path, media_cookie=self.headers["Cookie"])
+            return
         if parsed.path in ("/health", "/api/health"):
             # 与 OmniVoice 对齐的健康检查格式：{"ok": true, "service", ...}。
             # 刻意保持轻量：不取锁、不 import 重依赖，GPU 忙时也要能秒回。
@@ -3665,6 +3759,7 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
                     "job_store_id": _async_manager().store_id,
                     "modes": ["sttn", "lama", "propainter", "lama_area", "blur_cover"],
                     "ocr_presets": sorted(_OCR_PRESETS.keys()),
+                    "presets": REMOVAL_PRESETS,
                     "deprecated_route_aliases": _DEPRECATED_ROUTE_ALIASES,
                     "deprecated_route_usage": dict(_DEPRECATED_ROUTE_USAGE),
                     "defaults": {
@@ -3685,6 +3780,7 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
                         "async_jobs": True,
                         "job_cancellation": True,
                         "range_downloads": True,
+                        "preview": True,
                         "local_video_paths": bool(INPUT_ROOT) or not API_KEY,
                         "remote_video_urls": not (API_KEY or INPUT_ROOT),
                         "mask_strategies": ["rectangle", "glyph"],
@@ -3787,6 +3883,9 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
         if not self._authorized():
             return
         parsed = urlparse(self.path)
+        if parsed.path.startswith("/ui/jobs/") and parsed.path.endswith("/authorize"):
+            self._authorize_media(parsed.path[len("/ui/jobs/"):-len("/authorize")])
+            return
         if parsed.path.startswith("/api/jobs/") and parsed.path.endswith("/cancel"):
             self._handle_cancel(parsed.path[len("/api/jobs/"):-len("/cancel")])
             return
@@ -3959,6 +4058,9 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
                     # A replay under the same sync ID may have several published outputs.
                     filename = result["filename"]
                     (job_dir / (".published-" + filename)).touch()
+                    if "preview" in result:
+                        source = Path(urlparse(result["preview"]["source_url"]).path).name
+                        (job_dir / (".published-" + source)).touch()
                     if "processing" in result:
                         (job_dir / (".published-" + Path(filename).with_suffix(".json").name)).touch()
                 result["timings_seconds"] = timings
@@ -4032,7 +4134,7 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_sync_failure(job_dir, exc)
 
-    def _handle_download(self, path):
+    def _handle_download(self, path, *, media_cookie=None):
         # Legacy synchronous clients do not send a store ID. Async clients do,
         # so an address recycled between status and download cannot serve a
         # different work directory's file under the same job name.
@@ -4058,15 +4160,18 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
         manager = _async_manager()
         with manager.lock, _DOWNLOAD_LOCK:
             file_path = job_root / filename
+            state = None
             if job_root.is_symlink() or file_path.is_symlink():
                 published = False
             elif (job_root / STATE_NAME).exists() or (job_root / STATE_NAME).is_symlink():
                 state = manager._read(job_id)
                 result = state.get("result", {}) if state and state["status"] == "succeeded" else {}
-                published = path in (result.get("download_url"), result.get("processing", {}).get("audit_url"))
+                published = path in (result.get("download_url"), result.get("processing", {}).get("audit_url"),
+                                     result.get("preview", {}).get("source_url"))
             else:
                 published = not (API_KEY or INPUT_ROOT) or (job_root / (".published-" + filename)).is_file()
-            if not published or file_path.resolve().parent != job_root.resolve():
+            unauthorized = media_cookie is not None and not _valid_media_cookie(media_cookie, manager.store_id, state)
+            if unauthorized or not published or file_path.resolve().parent != job_root.resolve():
                 input_file = None
             else:
                 try:
@@ -4079,6 +4184,9 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
             if input_file is not None:
                 _DOWNLOAD_COUNTS[job_id] = _DOWNLOAD_COUNTS.get(job_id, 0) + 1
         if input_file is None:
+            if unauthorized:
+                self._authorized()
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"error_code": "FILE_NOT_FOUND", "error": "file_not_found"})
             return
         try:
@@ -4121,7 +4229,11 @@ class RemoverAPIHandler(BaseHTTPRequestHandler):
                 if request_id:
                     self.send_header("X-Request-ID", request_id)
                 self.send_header("Content-Length", str(stop - start))
-                self.send_header("Content-Disposition", f'attachment; filename="{file_path.name}"')
+                # The workbench keeps the user's filename local for batch downloads.
+                disposition = "attachment"
+                if urlparse(getattr(self, "path", "")).query != "download=1":
+                    disposition += f'; filename="{file_path.name}"'
+                self.send_header("Content-Disposition", disposition)
                 self.end_headers()
                 remaining = stop - start
                 while remaining:

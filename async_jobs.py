@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import fcntl
 import errno
 import json
 import math
@@ -131,6 +130,18 @@ def _valid_result(result, job_id, directory=None):
             return False
         urls.append(processing.get("audit_url"))
     prefix = "/download/" + job_id + "/"
+    if "preview" in result:
+        preview = result["preview"]
+        if (not isinstance(preview, dict) or preview.keys() != {"source_url", "segments"}
+                or preview["source_url"] != prefix + "source_preview.mp4"
+                or not isinstance(preview["segments"], list) or not 1 <= len(preview["segments"]) <= 3):
+            return False
+        for segment in preview["segments"]:
+            if (not isinstance(segment, dict) or segment.keys() != {"start", "duration"}
+                    or any(t is None or not valid_deadline(t) for t in segment.values())
+                    or segment["start"] < 0 or not 0 < segment["duration"] <= 3):
+                return False
+        urls.append(preview["source_url"])
     for url in urls:
         if not isinstance(url, str) or not url.startswith(prefix) or urlsplit(url).path != url:
             return False
@@ -174,6 +185,8 @@ class AsyncJobs:
     """
 
     def __init__(self, root, processor, progress, process_lock, *, max_pending=None, ttl_seconds=6 * 3600):
+        import fcntl
+
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         # A second server sharing this directory must not mistake a live
@@ -448,8 +461,9 @@ class AsyncJobs:
                 body["percent"] = 100.0
                 body["download_url"] = state["result"]["download_url"]
                 body["fallback_triggered"] = state["result"]["fallback_triggered"]
-                if "processing" in state["result"]:
-                    body["processing"] = state["result"]["processing"]
+                for key in ("processing", "preview"):
+                    if key in state["result"]:
+                        body[key] = state["result"][key]
             if state.get("error"):
                 body["error"] = state["error"]
             return body
@@ -465,6 +479,8 @@ class AsyncJobs:
         self.queue.put(job_id)
 
     def _run_queue(self):
+        import fcntl
+
         while True:
             job_id = self.queue.get()
             try:
@@ -531,6 +547,8 @@ class AsyncJobs:
             try:
                 published = {"download_url": result.get("download_url"),
                              "fallback_triggered": bool(result.get("fallback_triggered"))}
+                if "preview" in result:
+                    published["preview"] = result["preview"]
                 if "processing" in result:
                     published["processing"] = {key: value for key, value in result["processing"].items()
                                                if key in PROCESSING_FIELDS}

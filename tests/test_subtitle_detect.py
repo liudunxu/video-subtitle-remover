@@ -60,6 +60,7 @@ def test_ocr_device_respects_hardware_switch_and_paddle(monkeypatch, enabled, co
     paddle.device.is_compiled_with_cuda.return_value = compiled
     paddle.device.cuda.device_count.return_value = count
     model = Mock()
+    monkeypatch.setattr(subtitle_detect, "ModelConfig", Mock())
     monkeypatch.setitem(sys.modules, "paddle", paddle)
     monkeypatch.setitem(sys.modules, "paddleocr", SimpleNamespace(TextDetection=model))
     monkeypatch.setattr(config.hardwareAcceleration, "value", enabled)

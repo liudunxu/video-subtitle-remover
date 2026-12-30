@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="dark">
+  <title>字幕擦除工作台 · VSR</title>
+  <link rel="stylesheet" href="/ui/style.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="add" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18L18 6"/></symbol>
+    <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.6 2.6 0 1 1 4.1 2.2q-1.6.9-1.6 2.3M12 17v-.2"/></symbol>
+    <symbol id="video" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m10 9 5 3-5 3z"/></symbol>
+    <symbol id="list" viewBox="0 0 24 24"><path d="M4 6h.2M4 12h.2M4 18h.2M9 6h11M9 12h11M9 18h11"/></symbol>
+    <symbol id="adjust" viewBox="0 0 24 24"><circle cx="8" cy="7" r="2.5"/><circle cx="16" cy="17" r="2.5"/><path d="M2 7h3.5m5 0H22M2 17h11.5m5 0H22"/></symbol>
+    <symbol id="bolt" viewBox="0 0 24 24"><path d="m14 2-10 12h7l-1 8 10-12h-7z"/></symbol>
+    <symbol id="balance" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></symbol>
+    <symbol id="fine" viewBox="0 0 24 24"><path d="M10 4q1.3 7.4 8 9-6.7 1.6-8 9-1.3-7.4-8-9 6.7-1.6 8-9zM19 2v6M16 5h6"/></symbol>
+    <symbol id="auto" viewBox="0 0 24 24"><path d="M3 9V5q0-2 2-2h4m6 0h4q2 0 2 2v4M3 15v4q0 2 2 2h4m6 0h4q2 0 2-2v-4M6 12h12"/></symbol>
+    <symbol id="box" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2" stroke-dasharray="4 4"/></symbol>
+    <symbol id="save" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="m7 4 13 8-13 8z" fill="currentColor"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="4"/></symbol>
+    <symbol id="sound" viewBox="0 0 24 24"><path d="M2 9h5l5-5v16l-5-5H2zM16 8q4 4 0 8M19 5q7 7 0 14"/></symbol>
+    <symbol id="mute" viewBox="0 0 24 24"><path d="M2 9h5l5-5v16l-5-5H2zM16 9l6 6m0-6-6 6"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M3 9V4h6m6 0h6v5M3 15v5h6m6 0h6v-5"/></symbol>
+    <symbol id="compare" viewBox="0 0 24 24"><path d="M12 2v20M8 5H5q-2 0-2 2v10q0 2 2 2h3M16 5h3q2 0 2 2v10q0 2-2 2h-3"/></symbol>
+  </svg>
+  <header>
+    <div class="wrap top">
+      <div class="brand">
+        <svg viewBox="0 0 40 34" width="39" height="34" aria-hidden="true">
+          <path fill="currentColor" d="M0 3h10l8 16L28 3h11L20 32h-6Z"/>
+          <path fill="#fff" d="M14 3h10l-5.5 9Z"/>
+        </svg>VSR
+      </div>
+      <h1>字幕擦除工作台</h1>
+      <button id="connect" class="text" title="检查服务连接" aria-live="polite">连接中</button>
+      <button id="help-button" class="text" aria-label="使用帮助"><svg class="icon"><use href="#help"/></svg><span>使用帮助</span></button>
+    </div>
+  </header>
+  <main class="wrap">
+    <input id="files" type="file" multiple accept="video/*,.mov,.mkv,.flv,.avi,.m4v,.ts,.webm" hidden>
+    <section id="screen" aria-label="画面预览">
+      <div class="bar">
+        <h2><svg class="icon"><use href="#video"/></svg>画面预览</h2>
+        <div id="tabs" class="switch" hidden>
+          <button data-view="original">原片</button>
+          <button data-view="before" hidden>片段原画</button>
+          <button data-view="preview" hidden>擦除预览</button>
+          <button data-view="output" hidden>成片</button>
+        </div>
+      </div>
+      <div id="stage">
+        <div id="drop">
+          <svg class="art" viewBox="0 0 224 142" aria-hidden="true">
+            <defs>
+              <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#cf6059"/><stop offset=".6" stop-color="#ffa461"/><stop offset="1" stop-color="#ffcc87"/></linearGradient>
+              <pattern id="film" width="14" height="8" patternUnits="userSpaceOnUse"><rect x="3" y="1" width="8" height="5" rx="1" fill="#51545b"/></pattern>
+              <clipPath id="still"><rect x="34" y="29" width="156" height="86" rx="4"/></clipPath>
+            </defs>
+            <g transform="rotate(-10 112 74)">
+              <rect x="22" y="17" width="178" height="112" rx="9" fill="#202329" stroke="#585c63"/>
+              <rect x="29" y="24" width="164" height="98" rx="4" fill="#2e333b"/>
+            </g>
+            <g transform="rotate(5 112 74)">
+              <rect x="24" y="12" width="176" height="120" rx="10" fill="#24262c" stroke="#63666b"/>
+              <path d="M35 16h154v8H35zM35 120h154v8H35z" fill="url(#film)"/>
+              <g clip-path="url(#still)">
+                <rect x="34" y="29" width="156" height="86" fill="url(#sky)"/>
+                <circle cx="137" cy="67" r="21" fill="#ffecb7"/>
+                <path d="m34 77 28-17 12 9 18-13 35 24 20-9 18 6 25-7v45H34Z" fill="#b46863"/>
+                <path d="m34 59 18 5 11 9 16 1 30 15 19 2 35-10 27-16v50H34Z" fill="#774955"/>
+                <path d="m34 84 41 6 19 4 36-1 16 1 44-5v26H34Z" fill="#f9b17d"/>
+                <path d="M112 97h37m-19 5h12m-43-2h20m-35 7h27" stroke="#fff0c3" stroke-width="1.5" stroke-linecap="round"/>
+                <path d="m34 71 22 11 10 10 26 5-14 6 44 12H34Zm156-2-28 20-22 6 13 3-24 9 17 8h44Z" fill="#363342"/>
+                <path d="m34 92 20 6 12 12 20 5H34Zm156-10-22 15-1 6-22 12h45Z" fill="#232734"/>
+              </g>
+            </g>
+            <path d="M197 5q.6 14 14 15-13.4.7-14 15-.6-14.3-14-15 13.4-1 14-15Z" fill="#ffcf7e"/>
+            <path d="M213 37v10m-5-5h10M12 94v10m-5-5h10" stroke="#ffcf7e" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <h3>拖放视频到这里</h3>
+          <p>支持多选，添加后可逐个调整字幕区域</p>
+          <button id="choose" class="primary"><svg class="icon"><use href="#add"/></svg>选择视频</button>
+        </div>
+        <video id="player" preload="metadata" playsinline hidden></video>
+        <p id="unavailable" hidden></p>
+        <svg id="overlay" hidden>
+          <rect id="selection" vector-effect="non-scaling-stroke" hidden/>
+        </svg>
+      </div>
+      <div id="playback" hidden>
+        <button id="toggle" class="text" aria-label="播放"><svg class="icon"><use href="#play"/></svg></button>
+        <input type="range" id="seek" min="0" value="0" step="0.01" aria-label="播放进度">
+        <span id="time"></span>
+        <button id="audio" class="text" aria-label="静音"><svg class="icon"><use href="#sound"/></svg></button>
+        <button id="full" class="text" aria-label="切换全屏" title="切换全屏"><svg class="icon"><use href="#expand"/></svg></button>
+      </div>
+      <div class="meta">
+        <span id="filename">MP4 · MOV · WebM · MKV</span>
+        <span id="size"></span>
+      </div>
+    </section>
+
+    <section id="controls" aria-labelledby="controls-title">
+      <div class="bar">
+        <h2 id="controls-title"><svg class="icon"><use href="#adjust"/></svg>擦除设置</h2>
+        <button id="reset" class="text">恢复默认</button>
+      </div>
+      <div class="settings">
+        <fieldset id="config">
+          <legend>处理模式</legend>
+          <label class="mode"><svg class="icon"><use href="#bolt"/></svg>
+            <span>极速<small>快速识别，适合清晰的常规字幕</small></span>
+            <input type="radio" name="preset" value="fast">
+          </label>
+          <label class="mode"><svg class="icon"><use href="#balance"/></svg>
+            <span>均衡<small>自动采样，兼顾速度与修复效果</small></span>
+            <input type="radio" name="preset" value="balanced" checked>
+          </label>
+          <label class="mode"><svg class="icon"><use href="#fine"/></svg>
+            <span>精细<small>逐帧提取字形，适合白字深描边</small></span>
+            <input type="radio" name="preset" value="fine">
+          </label>
+        </fieldset>
+        <fieldset id="region">
+          <legend>字幕区域</legend>
+          <div class="switch">
+            <button id="automatic" aria-pressed="true"><svg class="icon"><use href="#auto"/></svg>自动定位</button>
+            <button id="manual" aria-pressed="false" disabled><svg class="icon"><use href="#box"/></svg>手动框选</button>
+          </div>
+          <p id="area-info">处理时自动查找字幕位置</p>
+          <details id="coordinates" hidden>
+            <summary>编辑像素坐标</summary>
+            <div>
+              <label>上<input type="number" step="1" min="0"></label>
+              <label>下<input type="number" step="1" min="1"></label>
+              <label>左<input type="number" step="1" min="0"></label>
+              <label>右<input type="number" step="1" min="1"></label>
+            </div>
+            <button id="apply">应用坐标</button>
+          </details>
+        </fieldset>
+        <details id="advanced">
+          <summary>高级设置</summary>
+          <fieldset>
+            <label>字幕检测频率
+              <select id="sampling">
+                <option value="">跟随模式</option>
+                <option value="1">逐帧检测</option>
+                <option value="2">每 2 帧检测</option>
+              </select>
+            </label>
+            <label id="rect-option">矩形外扩（横 / 纵）
+              <select id="padding">
+                <option value="">默认 12 / 16 px</option>
+                <option value="6,8">缩小 6 / 8 px</option>
+                <option value="18,24">扩大 18 / 24 px</option>
+              </select>
+            </label>
+            <label id="glyph-option" hidden>字形检测最长边
+              <select id="glyph-side">
+                <option value="">默认 640 px</option>
+                <option value="960">960 px</option>
+                <option value="1280">1280 px</option>
+              </select>
+            </label>
+          </fieldset>
+        </details>
+        <div class="actions">
+          <button id="preview" disabled><svg class="icon"><use href="#compare"/></svg>生成预览</button>
+          <button id="submit" class="primary" disabled><svg class="icon"><use href="#play"/></svg>处理全片</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="queue" aria-label="视频队列">
+      <div class="bar">
+        <h2><svg class="icon"><use href="#list"/></svg>视频队列<span id="count">0</span></h2>
+        <button id="append" class="text"><svg class="icon"><use href="#add"/></svg>添加视频</button>
+        <button id="batch" hidden>全部处理</button>
+      </div>
+      <p id="empty">还没有添加视频</p>
+      <ul></ul>
+    </section>
+  </main>
+
+  <template id="entry">
+    <li>
+      <button class="pick text">
+        <svg class="icon"><use href="#video"/></svg>
+        <span class="title"></span><span class="profile"></span>
+        <span class="status"></span>
+      </button>
+      <button class="cancel" hidden>取消</button>
+      <button class="retry" hidden>恢复查询</button>
+      <button class="download" hidden><svg class="icon"><use href="#save"/></svg>下载成片</button>
+      <button class="remove text" aria-label="移出队列" title="移出队列"><svg class="icon"><use href="#close"/></svg></button>
+      <progress max="100" hidden></progress>
+      <p class="message" hidden></p>
+    </li>
+  </template>
+
+  <dialog id="guide" aria-labelledby="guide-title">
+    <div class="bar">
+      <h2 id="guide-title">使用帮助</h2>
+      <button class="text" aria-label="关闭"><svg class="icon"><use href="#close"/></svg></button>
+    </div>
+    <h3>先预览，再处理全片</h3>
+    <p>选择视频后可以直接使用均衡模式。生成预览会上传原片，抽取开头、中段和结尾的静音片段。切换「片段原画」和「擦除预览」对照检查。处理全片时会重新上传原片，保留声音。</p>
+    <h3>有漏字或误擦时</h3>
+    <p>将原片暂停在字幕清晰的位置，选择手动框选，拖出包含整行文字的范围。框内仍会检测文字。每段视频的模式和区域均可独立调整。</p>
+    <h3>批量处理</h3>
+    <p>全部处理会按队列顺序提交待处理的视频。保持页面打开直到完成，请及时下载结果。关闭页面会丢失当前列表，已经提交的任务仍可能在服务端运行。</p>
+    <h3>连接服务</h3>
+    <p>上传和处理都使用当前页面所在的服务。密钥只保存在页面内存，网络中断时请恢复查询原任务。</p>
+  </dialog>
+  <dialog id="access" aria-labelledby="access-title">
+    <form>
+      <h2 id="access-title">连接处理服务</h2>
+      <p id="key-info">此服务需要 API 密钥。密钥只在当前页面使用。</p>
+      <label>API 密钥<input id="key" type="password" required autocomplete="off" autofocus></label>
+      <div class="actions">
+        <button type="button">稍后连接</button>
+        <button class="primary">连接</button>
+      </div>
+    </form>
+  </dialog>
+  <div id="note" role="status" hidden></div>
+</body>
+</html>

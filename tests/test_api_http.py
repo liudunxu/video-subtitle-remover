@@ -52,6 +52,9 @@ def test_openapi_matches_advertised_routes_and_options(service):
     assert spec["info"]["version"] == caps["api_schema_version"]
     assert schemas["RemovalOptions"]["properties"]["mode"]["enum"] == caps["modes"]
     assert sorted(schemas["OcrPreset"]["enum"]) == caps["ocr_presets"]
+    payload = schemas["RemovalPayload"]["allOf"][1]["properties"]
+    assert payload["preset"]["enum"] == list(caps["presets"])
+    assert payload["preset"]["default"] == "balanced" and payload["preview"]["default"] is False
     assert set(schemas["Processing"]["properties"]) == PROCESSING_FIELDS
     for section, fields in (
         ("removal", schemas["RemovalOptions"]["properties"]),
@@ -296,3 +299,113 @@ def test_upload_budget_and_write_failures(service, monkeypatch):
     assert result.status_code == 507 and "private path" not in result.text
     assert manager.public("limited")["error"]["code"] == "RECEIVE_INTERRUPTED"
     assert not manager.upload_bytes and not manager.output_bytes and not manager.inflight
+
+
+def test_web_assets_and_scoped_media_authorization(service, monkeypatch):
+    base, manager = service
+    monkeypatch.setattr(api, "API_KEY", "test-key")
+    headers = {"Authorization": "Bearer test-key", "X-Job-Store-Id": manager.store_id}
+    index = requests.get(base + "/ui", timeout=5)
+    assert index.url.endswith("/ui/") and index.status_code == 200
+    assert "frame-ancestors 'none'" in index.headers["Content-Security-Policy"]
+    assert index.headers["X-Content-Type-Options"] == "nosniff"
+    for asset in ("index.html", "app.js", "style.css"):
+        response = requests.get(base + "/ui/" + asset, timeout=5)
+        assert response.status_code == 200 and "test-key" not in response.text
+    assert requests.get(base + "/ui/api.py", timeout=5).status_code == 401
+
+    authorize = base + "/ui/jobs/sample/authorize"
+    assert requests.post(authorize, timeout=5).status_code == 401
+    assert requests.post(authorize, headers={"Authorization": "Bearer test-key"}, timeout=5).status_code == 400
+    wrong = {**headers, "X-Job-Store-Id": "other"}
+    assert requests.post(authorize, headers=wrong, timeout=5).status_code == 409
+    assert requests.post(authorize, headers=headers, timeout=5).status_code == 404
+    for job in ("sample", "other"):
+        assert requests.post(base + "/api/jobs/remove-subtitle", files={"video": b"input"},
+                             headers={**headers, "X-Job-Id": job}, timeout=5).status_code == 202
+        manager.queue.join()
+    issued = requests.post(authorize, headers=headers, timeout=5)
+    cookie = issued.headers["Set-Cookie"]
+    assert "test-key" not in cookie and "HttpOnly" in cookie and "Path=/download/sample/" in cookie
+    assert "SameSite=Strict" in cookie and "Max-Age=3600" in cookie
+    media = {"Cookie": cookie.split(";")[0]}
+    url = base + "/download/sample/clean.mp4"
+    partial = requests.get(url, headers={**media, "Range": "bytes=1-2"}, timeout=5)
+    assert partial.status_code == 206 and partial.content == b"le"
+    assert partial.headers["Content-Disposition"] == 'attachment; filename="clean.mp4"'
+    download = requests.get(url + "?download=1", headers=media, timeout=5)
+    assert download.content == b"clean" and download.headers["Content-Disposition"] == "attachment"
+    assert requests.get(url, headers={"Cookie": media["Cookie"] + "0"}, timeout=5).status_code == 401
+    assert requests.get(url.replace("sample", "other"), headers=media, timeout=5).status_code == 401
+    assert requests.get(base + "/api/status", headers=media, timeout=5).status_code == 401
+    assert requests.get(base + "/download/sample/source.mp4", headers=media, timeout=5).status_code == 404
+    state = manager._read("sample")
+    expired = int(time.time()) - 1
+    signature = api._media_signature(manager.store_id, state, expired)
+    assert not api._valid_media_cookie(f"vsr_media={expired}.{signature}", manager.store_id, state)
+    manager._write("sample", state)
+    assert requests.get(url, headers=media, timeout=5).status_code == 401
+    monkeypatch.setattr(api, "API_KEY", "")
+    public = requests.post(authorize, headers=headers, timeout=5)
+    assert public.status_code == 200 and "Set-Cookie" not in public.headers
+
+
+def test_preview_payload_and_publication(service, monkeypatch):
+    base, manager = service
+    monkeypatch.setattr(api, "API_KEY", "test-key")
+    headers = {"Authorization": "Bearer test-key"}
+    caps = requests.get(base + "/api/capabilities", headers=headers, timeout=5).json()
+    assert caps["presets"] == api.REMOVAL_PRESETS and caps["features"]["preview"]
+    assert api._normalize_options({}) == api._normalize_options({"preset": "balanced"})
+    fine = api._normalize_options({"preset": "fine"})
+    assert fine["mask_strategy"] == "glyph" and fine["ocr_sample_step"] == 1
+    assert api._normalize_options({"preset": "fast", "options": {"ocr_preset": "default"}})["ocr_preset"] == "default"
+
+    def submit(job, payload, sync=False):
+        path = "/api/remove-subtitle" if sync else "/api/jobs/remove-subtitle"
+        return requests.post(base + path, headers={**headers, "X-Job-Id": job},
+                             files={"video": ("input.mp4", b"original")}, timeout=5,
+                             data={"payload": json.dumps(payload)})
+
+    invalid_inputs = [{"preset": "unknown"}, {"preset": []}, {"preview": 1}, {"preview": "false"}]
+    for i, invalid in enumerate(invalid_inputs):
+        assert submit(f"bad{i}", invalid).status_code == 400
+        assert manager.public(f"bad{i}")["status"] == "failed"
+
+    def clip(source, area):
+        target = source.with_name(source.stem + "_preview.mp4")
+        target.write_bytes(b"clip")
+        return target, [{"start": 4, "duration": 1}]
+
+    def remove(video, area, options, *args, **kwargs):
+        assert video.read_bytes() == b"clip" and options["ocr_preset"] == "fast"
+        output = video.with_name("clean.mp4")
+        output.write_bytes(b"clean")
+        return output, False
+
+    def process(payload, job, directory):
+        return api._process_removal(payload, job, directory, time.time(), job,
+                                    lambda j, name: f"/download/{j}/{name}")
+
+    monkeypatch.setattr("backend.preview.make_preview", clip)
+    monkeypatch.setattr(api, "_run_subtitle_remover", remove)
+    monkeypatch.setattr(manager, "processor", process)
+    payload = {"preset": "fast", "preview": True, "auto_detect_area": False}
+    assert submit("preview", payload).status_code == 202
+    manager.queue.join()
+    job = requests.get(base + "/api/jobs/preview", headers=headers, timeout=5).json()
+    assert job["status"] == "succeeded" and job["preview"]["segments"] == [{"start": 4, "duration": 1}]
+    assert requests.get(base + job["preview"]["source_url"], headers=headers, timeout=5).content == b"clip"
+    assert submit("preview", {**payload, "preview": False}).status_code == 409
+    sync = submit("sync", payload, True).json()
+    assert requests.get(sync["preview"]["source_url"], headers=headers, timeout=5).content == b"clip"
+    assert requests.get(sync["download_url"], headers=headers, timeout=5).content == b"clean"
+
+    def fail(*args, **kwargs):
+        raise api.RequestError(422, "no subtitles")
+
+    monkeypatch.setattr(api, "_run_subtitle_remover", fail)
+    assert submit("empty", payload).status_code == 202
+    manager.queue.join()
+    assert manager.public("empty")["status"] == "failed"
+    assert requests.get(base + "/download/empty/source_preview.mp4", headers=headers, timeout=5).status_code == 404

@@ -2,9 +2,23 @@
 
 # Video Subtitle Remover
 
-Remove **burned-in subtitles** from a video. Use the [CLI](#cli) for local files or the [HTTP service](#http-api) for automatic area discovery, stroke masks and persistent jobs. For a separate subtitle track, drop the track with a container tool.
+Remove **burned-in subtitles** in the browser, on the command line or through the [HTTP API](docs/api.md). For a separate subtitle track, drop the track with a container tool.
 
-[Install](#install) · [Architecture](docs/architecture.md) · [API reference](docs/api.md) · [Glyph pipeline](docs/glyph_pipeline.md) · [Vast.ai runbook](docs/vast_ai_gpu_service_runbook_zh.md) · [Contributing](AGENTS.md) (guides in Chinese)
+[Web app](docs/web.md) · [Install](#install) · [Offline models](docs/models.md) · [Deployment](docs/deployment.md) · [Architecture](docs/architecture.md) · [API reference](docs/api.md) · [Glyph pipeline](docs/glyph_pipeline.md) · [Contributing](AGENTS.md) (guides in Chinese)
+
+## Quick start
+
+On x86_64 Linux or Apple Silicon, install Git, [uv](https://docs.astral.sh/uv/getting-started/installation/), FFmpeg with libx264 and ffprobe. From the Git checkout, run the following commands. To skip the bundled weights and sample clips, use the [lightweight installer](docs/deployment.md#首次安装).
+
+```bash
+bash install.sh
+source .venv/bin/activate
+vsr serve
+```
+
+Open [http://127.0.0.1:6006/ui/](http://127.0.0.1:6006/ui/), drop a video and try the default balanced mode with automatic region detection. The browser uploads the whole file for a roughly three-second preview. Processing the full video uploads it again.
+
+For local files you can also run `vsr remove input.mp4` directly. The installer selects dependencies for your hardware and runs diagnostics. Use `vsr doctor` to repeat those checks, `vsr models list --verify` to verify weights, and `vsr update` to update a Git checkout installed with the script.
 
 [![Illustrated Glyph workflow from a captioned frame through OCR and a stroke mask to a reconstructed frame](docs/diagrams/removal.svg)](docs/glyph_pipeline.md)
 
@@ -12,7 +26,7 @@ Remove **burned-in subtitles** from a video. Use the [CLI](#cli) for local files
 
 ## Choose a starting point
 
-- **General use**  Start with the API default `mode=sttn` or CLI `sttn-det`. STTN repairs expanded OCR rectangles.
+- **General use**  Start with the API default `mode=sttn` or `vsr remove`. STTN repairs expanded OCR rectangles.
 - **Known band**  Set `sub_area` and `ocr_preset=fast` to skip area discovery and crop OCR input. Switch back to `default` if OCR misses small text.
 - **White captions with dark outlines**  Use `mode=sttn` and `mask_strategy=glyph`. Narrower masks need extra scans and temporary space.
 - **Rapid changes**  Set `ocr_sample_step=1` to run OCR on every frame at a higher cost.
@@ -24,7 +38,7 @@ Colored or translucent text, moving backgrounds and titles can lead to missed or
 
 If you already have access to a running service, skip to the [Python client](#python-client). You only need Python 3.11 or 3.12 and the client script on your machine.
 
-Use [uv](https://docs.astral.sh/uv/getting-started/installation/) with Python 3.11 or 3.12. Install a current [FFmpeg](https://ffmpeg.org/download.html) with `libx264` and put both `ffmpeg` and `ffprobe` on PATH. The pipeline prefers this pair. The repository includes fallback binaries for some platforms. On first use, LaMa and ProPainter need permission to assemble their weights in the corresponding model directory.
+Use [uv](https://docs.astral.sh/uv/getting-started/installation/) with Python 3.11 or 3.12. Install a current [FFmpeg](https://ffmpeg.org/download.html) with `libx264` and put both `ffmpeg` and `ffprobe` on PATH. The pipeline prefers this pair. The repository includes fallback binaries for some platforms. LaMa and ProPainter assemble split weights on first use. Read-only checkouts use the [model cache](docs/models.md).
 
 ```bash
 git clone --depth 1 https://github.com/liudunxu/video-subtitle-remover.git
@@ -53,12 +67,24 @@ ffmpeg -n -ss 0.8 -i test/test.mp4 -t 0.48 -c:v libx264 -preset fast -crf 16 -c:
 
 ## CLI
 
+After activating the environment, run the same automatic region detection and removal pipeline used by the API. Area coordinates are top, bottom, left and right in original video pixels.
+
+```bash
+vsr remove input.mp4 --preview
+vsr remove input.mp4
+vsr remove input.mp4 --preset fine --area 900 1050 0 1920 -o clean.mp4
+```
+
+The default output is `<stem>_preview.mp4` for a silent preview or `<stem>_no_sub.mp4` for the full video. Existing files are protected. Use `-o` to select another path. Choose `fast` for faster OCR, `balanced` (default) for standard STTN or `fine` for per-frame Glyph masks.
+
+### Legacy CLI
+
 ```bash
 uv run --no-sync vsr-cli -i test/test.mp4 -o output.mp4 --inpaint-mode sttn-det
 uv run --no-sync vsr-cli --help
 ```
 
-Repeat `-c YMIN YMAX XMIN XMAX` to select multiple regions. For example, use `-c 900 1050 100 1820` on a 1920×1080 video. Omitting `-o` writes `<stem>_no_sub.mp4` beside the input. **The CLI defaults to `sttn-auto`, which skips detection and processes the full frame when no area is selected.** Use the API for Glyph.
+Repeat `-c YMIN YMAX XMIN XMAX` to select multiple regions. For example, use `-c 900 1050 100 1820` on a 1920×1080 video. Omitting `-o` writes `<stem>_no_sub.mp4` beside the input. **`vsr-cli` defaults to `sttn-auto`, which skips detection and processes the full frame when no area is selected.** For Glyph use `vsr remove --preset fine` or the API.
 
 ## HTTP API
 
@@ -68,7 +94,7 @@ The HTTP queue requires POSIX file locks. For local use, bind the service to the
 uv run --no-sync vsr-api --host 127.0.0.1 --port 6006
 ```
 
-**Before exposing the service**, enable HTTPS, restrict network access and upload size, and set the server’s `VSR_API_KEY` environment variable. By default, the service accepts server paths and remote URLs without authentication. With a key set, health checks stay public, all other requests require a Bearer token and the service accepts uploads only by default. To allow server files, set `VSR_API_INPUT_ROOT` to a dedicated input directory. Setting this directory also disables remote URLs. See [API environment variables](docs/api.md#环境变量).
+**Before exposing the service**, enable HTTPS, restrict network access and upload size, and set the server’s `VSR_API_KEY` environment variable. By default, the service accepts server paths and remote URLs without authentication. With a key set, health checks and static UI assets stay public. API clients use a Bearer token and the service accepts uploads only by default. To allow server files, set `VSR_API_INPUT_ROOT` to a dedicated input directory. Setting this directory also disables remote URLs. See [API environment variables](docs/api.md#环境变量).
 
 ### Python client
 
