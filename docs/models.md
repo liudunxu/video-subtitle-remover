@@ -19,6 +19,8 @@ vsr models list --verify
 | `lama` | 196.3 MiB | LaMa 修复、图片及传统 ProPainter 的单帧回退 |
 | `propainter` | 190.0 MiB | ProPainter 修复，包含光流和补全权重 |
 
+OCR 只能在 CPU 上运行时（如 Apple Silicon），Server 检测可占到 Glyph 处理时间的一半。在工作目录的 `config/config.json` 中把 `Main.SubtitleDetectMode` 设为 `PP_OCRv5_MOBILE` 并重启，全部 OCR 改用 `ocr-fast`，检测耗时约为原来的 1/4 至 1/10。代价是更容易漏检：仓库 `test/` 的 5 个片段各取 6 秒对比，有 1 个漏掉了亮背景上的一条短字幕，其余 4 个的 Glyph 掩膜与 Server 基本一致。Paddle 能使用 GPU 时不建议更换。
+
 ## 离线部署
 
 在目标机准备好 Python 依赖和 FFmpeg。复制完整仓库的 `backend/models` 到目标机，保留其目录结构。也可复制另一台机器缓存中对应版本的模型目录。使用实际运行服务的账号导入。
